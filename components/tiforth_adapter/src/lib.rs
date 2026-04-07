@@ -12,7 +12,6 @@ const PLAN_KIND_CAST_UTF8_TO_DECIMAL: u32 = 1;
 const INPUT_ID_SCALAR: u32 = 0;
 const STATUS_KIND_OK: u32 = 0;
 const STATUS_KIND_PROTOCOL_ERROR: u32 = 5;
-const STATUS_CODE_NONE: u32 = 0;
 const STATUS_CODE_INSTANCE_FINISH_ONLY: u32 = 13;
 const PHYSICAL_TYPE_UTF8: u32 = 2;
 const PHYSICAL_TYPE_DECIMAL128: u32 = 4;
@@ -506,20 +505,7 @@ fn run_adapter_cast(
         unsafe {
             (api.continue_output)(instance, &mut continue_status, &mut continue_output);
         }
-        if continue_status.kind == STATUS_KIND_OK {
-            if continue_status.code != STATUS_CODE_NONE {
-                return Err(format!(
-                    "continue_output returned unexpected status code {}",
-                    continue_status.code
-                ));
-            }
-            if continue_output.row_count != 0 || continue_output.column_count != 0 {
-                return Err(
-                    "continue_output returned rows for scalar CAST, expected empty output"
-                        .to_string(),
-                );
-            }
-        } else if !(continue_status.kind == STATUS_KIND_PROTOCOL_ERROR
+        if !(continue_status.kind == STATUS_KIND_PROTOCOL_ERROR
             && continue_status.code == STATUS_CODE_INSTANCE_FINISH_ONLY)
         {
             return Err(format!(
@@ -528,6 +514,12 @@ fn run_adapter_cast(
                 continue_status.code,
                 continue_status.message_string()
             ));
+        }
+        if continue_output.row_count != 0 || continue_output.column_count != 0 {
+            return Err(
+                "continue_output returned rows for scalar CAST protocol error, expected empty output"
+                    .to_string(),
+            );
         }
 
         let mut finish_status = TiforthStatusV2::new();
