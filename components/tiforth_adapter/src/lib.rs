@@ -390,7 +390,7 @@ fn run_adapter_cast(
             decimal_precision: 10,
             decimal_scale_is_set: true,
             decimal_scale: 2,
-            max_block_size: 256,
+            max_block_size: 0,
         };
 
         let mut build_status = TiforthStatusV2::new();
