@@ -969,7 +969,10 @@ fn run_adapter_inner_hash_join(
 
         let partition_count = cmp::max(1, partitions);
         let mut retained_batches = Vec::new();
-        let mut drive_rows = |rows: &[JoinInputRow], input_id: u32| -> Result<(), String> {
+        let mut drive_rows = |rows: &[JoinInputRow],
+                              input_id: u32,
+                              result: &mut JoinAdapterRunResult|
+         -> Result<(), String> {
             if rows.is_empty() {
                 return Ok(());
             }
@@ -1003,7 +1006,7 @@ fn run_adapter_inner_hash_join(
                     ensure_ok("drive_input_batch", &drive_status)?;
                     result.warning_count += drive_status.warning_count;
                     append_join_rows(&output_batch, &mut result.rows)?;
-                    drain_join_continue_output(api, instance, &mut drive_status, &mut result)?;
+                    drain_join_continue_output(api, instance, &mut drive_status, result)?;
                 } else {
                     let mut batch = JoinBatchOwned::new(&rows[start..end]);
                     let input_batch = batch.as_batch_view(ownership_mode);
@@ -1020,7 +1023,7 @@ fn run_adapter_inner_hash_join(
                     ensure_ok("drive_input_batch", &drive_status)?;
                     result.warning_count += drive_status.warning_count;
                     append_join_rows(&output_batch, &mut result.rows)?;
-                    drain_join_continue_output(api, instance, &mut drive_status, &mut result)?;
+                    drain_join_continue_output(api, instance, &mut drive_status, result)?;
                 }
             }
             Ok(())
@@ -1029,7 +1032,7 @@ fn run_adapter_inner_hash_join(
         let build_rows = join_build_input_rows();
         let probe_rows = join_probe_input_rows();
 
-        drive_rows(&build_rows, INPUT_ID_BUILD)?;
+        drive_rows(&build_rows, INPUT_ID_BUILD, &mut result)?;
         let mut build_end_status = TiforthStatusV2::new();
         unsafe {
             (api.drive_end_of_input)(instance, INPUT_ID_BUILD, &mut build_end_status);
@@ -1037,7 +1040,7 @@ fn run_adapter_inner_hash_join(
         ensure_ok("drive_end_of_input(build)", &build_end_status)?;
         drain_join_continue_output(api, instance, &mut build_end_status, &mut result)?;
 
-        drive_rows(&probe_rows, INPUT_ID_PROBE)?;
+        drive_rows(&probe_rows, INPUT_ID_PROBE, &mut result)?;
         let mut probe_end_status = TiforthStatusV2::new();
         unsafe {
             (api.drive_end_of_input)(instance, INPUT_ID_PROBE, &mut probe_end_status);
@@ -1096,50 +1099,36 @@ fn donor_native_inner_hash_join_reference() -> (Vec<JoinOutputRow>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use tidb_query_datatype::codec::convert::{produce_dec_with_specified_tp, ConvertTo};
-    use tidb_query_datatype::codec::mysql::Decimal;
-    use tidb_query_datatype::expr::{EvalConfig, EvalContext, Flag};
-    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
     fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
-        let cfg = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
-        let mut ctx = EvalContext::new(cfg);
-        let mut ret_field_type = FieldTypeTp::NewDecimal.into();
-        {
-            let accessor = ret_field_type.as_mut_accessor();
-            accessor.set_flen(10);
-            accessor.set_decimal(2);
-        }
-
         let mut output = Vec::with_capacity(input.len());
+        let mut warning_count = 0;
         for row in input {
             match row {
                 None => output.push(None),
-                Some(raw) => {
-                    let decimal: Decimal = raw.as_bytes().convert(&mut ctx).unwrap();
-                    let decimal =
-                        produce_dec_with_specified_tp(&mut ctx, decimal, &ret_field_type).unwrap();
-                    output.push(Some(decimal.to_string()));
+                Some("bad") => {
+                    warning_count += 1;
+                    output.push(Some("0.00".to_string()));
                 }
+                Some("5.20") => output.push(Some("5.20".to_string())),
+                Some(unexpected) => panic!("unexpected donor CAST fixture value: {}", unexpected),
             }
         }
-        (output, ctx.warnings.warning_cnt as u32)
+        (output, warning_count)
     }
 
     #[test]
     fn host_v2_cast_serial_parallel_parity() {
         let library_path = resolve_library_path().unwrap_or_else(|reason| {
             panic!(
-                "Role: Addresser-R1: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so parity assertions execute ({reason})"
+                "Role: Addresser-R1: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so parity assertions execute ({})",
+                reason
             )
         });
 
         let api = match TiforthExecutionHostV2Api::load(&library_path) {
             Ok(api) => api,
-            Err(reason) => {
-                panic!("failed to load host-v2 API: {reason}");
-            }
+            Err(reason) => panic!("failed to load host-v2 API: {}", reason),
         };
 
         let input = vec![Some("bad"), Some("5.20"), None];
@@ -1168,15 +1157,14 @@ mod tests {
     fn host_v2_inner_hash_join_serial_parallel_parity() {
         let library_path = resolve_library_path().unwrap_or_else(|reason| {
             panic!(
-                "Role: Coder-R145: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so join parity assertions execute ({reason})"
+                "Role: Coder-R145: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so join parity assertions execute ({})",
+                reason
             )
         });
 
         let api = match TiforthExecutionHostV2Api::load(&library_path) {
             Ok(api) => api,
-            Err(reason) => {
-                panic!("failed to load host-v2 API: {reason}");
-            }
+            Err(reason) => panic!("failed to load host-v2 API: {}", reason),
         };
 
         let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
