@@ -3,8 +3,9 @@
 use libloading::Library;
 use std::cmp;
 use std::os::raw::c_char;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::thread;
 
 const EXECUTION_HOST_V2_ABI_VERSION: u32 = 4;
 const PLAN_KIND_CAST_UTF8_TO_DECIMAL: u32 = 1;
@@ -368,46 +369,6 @@ fn decode_output_rows(
     Ok(rows)
 }
 
-fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
-    let mut warning_count = 0;
-    let mut output = Vec::with_capacity(input.len());
-
-    for row in input {
-        match row {
-            None => output.push(None),
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    warning_count += 1;
-                    output.push(Some("0.00".to_string()));
-                    continue;
-                }
-
-                match trimmed.parse::<f64>() {
-                    Ok(value) if value.is_finite() => {
-                        let scaled = (value * 100.0).round() as i64;
-                        let negative = scaled < 0;
-                        let magnitude = scaled.unsigned_abs();
-                        let integer = magnitude / 100;
-                        let fractional = magnitude % 100;
-                        if negative {
-                            output.push(Some(format!("-{integer}.{fractional:02}")));
-                        } else {
-                            output.push(Some(format!("{integer}.{fractional:02}")));
-                        }
-                    }
-                    _ => {
-                        warning_count += 1;
-                        output.push(Some("0.00".to_string()));
-                    }
-                }
-            }
-        }
-    }
-
-    (output, warning_count)
-}
-
 fn run_adapter_cast(
     api: &TiforthExecutionHostV2Api,
     input: &[Option<&str>],
@@ -599,21 +560,104 @@ fn resolve_library_path() -> Result<PathBuf, String> {
     }
 }
 
+fn run_adapter_cast_parallel(
+    library_path: &Path,
+    input: &[Option<&str>],
+    partitions: usize,
+    ownership_mode: u32,
+) -> Result<AdapterRunResult, String> {
+    if input.is_empty() {
+        let api = TiforthExecutionHostV2Api::load(&library_path.to_path_buf())?;
+        return run_adapter_cast(&api, input, 1, ownership_mode);
+    }
+
+    let partition_count = cmp::max(1, partitions);
+    let chunk_size = cmp::max(1, (input.len() + partition_count - 1) / partition_count);
+    let mut handles = Vec::new();
+
+    for (partition_index, start) in (0..input.len()).step_by(chunk_size).enumerate() {
+        let end = cmp::min(input.len(), start + chunk_size);
+        let chunk: Vec<Option<String>> = input[start..end]
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect();
+        let library_path = library_path.to_path_buf();
+
+        handles.push(thread::spawn(
+            move || -> Result<(usize, AdapterRunResult), String> {
+                let api = TiforthExecutionHostV2Api::load(&library_path)?;
+                let borrowed: Vec<Option<&str>> =
+                    chunk.iter().map(|value| value.as_deref()).collect();
+                let result = run_adapter_cast(&api, &borrowed, 1, ownership_mode)?;
+                Ok((partition_index, result))
+            },
+        ));
+    }
+
+    let mut partition_results: Vec<Option<AdapterRunResult>> = Vec::with_capacity(handles.len());
+    partition_results.resize_with(handles.len(), || None);
+    for handle in handles {
+        let joined = handle
+            .join()
+            .map_err(|_| "parallel adapter worker panicked".to_string())?;
+        let (partition_index, result) = joined?;
+        partition_results[partition_index] = Some(result);
+    }
+
+    let mut merged = AdapterRunResult {
+        output: Vec::new(),
+        warning_count: 0,
+    };
+    for partition_result in partition_results {
+        let partition_result = partition_result
+            .ok_or_else(|| "missing parallel adapter partition result".to_string())?;
+        merged.warning_count += partition_result.warning_count;
+        merged.output.extend(partition_result.output);
+    }
+    Ok(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tidb_query_datatype::codec::convert::{produce_dec_with_specified_tp, ConvertTo};
+    use tidb_query_datatype::codec::mysql::Decimal;
+    use tidb_query_datatype::expr::{EvalConfig, EvalContext, Flag};
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+
+    fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
+        let cfg = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
+        let mut ctx = EvalContext::new(cfg);
+        let mut ret_field_type = FieldTypeTp::NewDecimal.into();
+        {
+            let accessor = ret_field_type.as_mut_accessor();
+            accessor.set_flen(10);
+            accessor.set_decimal(2);
+        }
+
+        let mut output = Vec::with_capacity(input.len());
+        for row in input {
+            match row {
+                None => output.push(None),
+                Some(raw) => {
+                    let decimal: Decimal = raw.as_bytes().convert(&mut ctx).unwrap();
+                    let decimal =
+                        produce_dec_with_specified_tp(&mut ctx, decimal, &ret_field_type).unwrap();
+                    output.push(Some(decimal.to_string()));
+                }
+            }
+        }
+        (output, ctx.warnings.warning_cnt as u32)
+    }
 
     #[test]
     fn host_v2_cast_serial_parallel_parity() {
-        let library_path = match resolve_library_path() {
-            Ok(path) => path,
-            Err(reason) => {
-                eprintln!(
-                    "set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library to run this donor adapter test ({reason})"
-                );
-                return;
-            }
-        };
+        let library_path = resolve_library_path().unwrap_or_else(|reason| {
+            panic!(
+                "Role: Addresser-R1: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so parity assertions execute ({reason})"
+            )
+        });
 
         let api = match TiforthExecutionHostV2Api::load(&library_path) {
             Ok(api) => api,
@@ -628,10 +672,11 @@ mod tests {
 
         let serial = run_adapter_cast(&api, &input, 1, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
             .expect("serial adapter run should succeed");
-        let parallel_borrow = run_adapter_cast(&api, &input, 2, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
-            .expect("parallel borrow adapter run should succeed");
+        let parallel_borrow =
+            run_adapter_cast_parallel(&library_path, &input, 2, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
+                .expect("parallel borrow adapter run should succeed");
         let parallel_foreign =
-            run_adapter_cast(&api, &input, 2, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
+            run_adapter_cast_parallel(&library_path, &input, 2, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
                 .expect("parallel foreign-retainable adapter run should succeed");
 
         assert_eq!(serial.warning_count, expected_warning_count);

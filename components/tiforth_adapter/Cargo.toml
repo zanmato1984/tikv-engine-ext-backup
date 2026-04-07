@@ -6,3 +6,6 @@ publish = false
 
 [dependencies]
 libloading = "0.7"
+
+[dev-dependencies]
+tidb_query_datatype = { path = "../tidb_query_datatype" }
