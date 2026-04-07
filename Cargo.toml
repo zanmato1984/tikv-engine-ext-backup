@@ -291,6 +291,7 @@ members = [
   "components/concurrency_manager",
   "components/server",
   "components/file_system",
+  "components/tiforth_adapter",
   "components/collections",
   "components/coprocessor_plugin_api",
   "components/resource_metering",
