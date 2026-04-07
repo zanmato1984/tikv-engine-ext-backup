@@ -9,16 +9,26 @@ use std::thread;
 
 const EXECUTION_HOST_V2_ABI_VERSION: u32 = 4;
 const PLAN_KIND_CAST_UTF8_TO_DECIMAL: u32 = 1;
+const PLAN_KIND_INNER_HASH_JOIN_UTF8_KEY_INT64_PAYLOAD: u32 = 2;
 const INPUT_ID_SCALAR: u32 = 0;
+const INPUT_ID_BUILD: u32 = 0;
+const INPUT_ID_PROBE: u32 = 1;
 const STATUS_KIND_OK: u32 = 0;
 const STATUS_KIND_PROTOCOL_ERROR: u32 = 5;
+const STATUS_CODE_NONE: u32 = 0;
 const STATUS_CODE_INSTANCE_FINISH_ONLY: u32 = 13;
+const STATUS_CODE_MORE_OUTPUT_AVAILABLE: u32 = 29;
+const PHYSICAL_TYPE_INT64: u32 = 1;
 const PHYSICAL_TYPE_UTF8: u32 = 2;
 const PHYSICAL_TYPE_DECIMAL128: u32 = 4;
 const BATCH_OWNERSHIP_BORROW_WITHIN_CALL: u32 = 1;
 const BATCH_OWNERSHIP_FOREIGN_RETAINABLE: u32 = 2;
 const AMBIENT_REQUIREMENT_SQL_MODE: u32 = 1u32 << 0;
+const AMBIENT_REQUIREMENT_CHARSET: u32 = 1u32 << 2;
+const AMBIENT_REQUIREMENT_DEFAULT_COLLATION: u32 = 1u32 << 3;
 const SQL_MODE_TRUNCATE_AS_WARNING: u32 = 2;
+const SESSION_CHARSET_UTF8MB4: u32 = 1;
+const DEFAULT_COLLATION_UTF8MB4_BIN: u32 = 1;
 const STATUS_MESSAGE_CAPACITY: usize = 256;
 
 #[repr(C)]
@@ -261,9 +271,138 @@ impl Utf8BatchOwned {
     }
 }
 
+struct JoinBatchOwned {
+    key_null_bitmap: Vec<u8>,
+    key_offsets: Vec<i32>,
+    key_data: Vec<u8>,
+    payload_values: Vec<i64>,
+    payload_null_bitmap: Vec<u8>,
+    columns: [TiforthExecutionColumnViewV2; 2],
+    row_count: u32,
+}
+
+impl JoinBatchOwned {
+    fn new(rows: &[JoinInputRow]) -> Self {
+        let mut key_null_bitmap = vec![0u8; (rows.len() + 7) / 8];
+        let mut key_offsets = Vec::with_capacity(rows.len() + 1);
+        let mut key_data = Vec::new();
+        key_offsets.push(0);
+
+        let mut payload_values = Vec::with_capacity(rows.len());
+        let mut payload_null_bitmap = vec![0u8; (rows.len() + 7) / 8];
+
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(join_key) = &row.join_key {
+                key_null_bitmap[index / 8] |= 1u8 << (index % 8);
+                key_data.extend_from_slice(join_key.as_bytes());
+            }
+            key_offsets.push(key_data.len() as i32);
+
+            if let Some(payload) = row.payload {
+                payload_null_bitmap[index / 8] |= 1u8 << (index % 8);
+                payload_values.push(payload);
+            } else {
+                payload_values.push(0);
+            }
+        }
+
+        let columns = [
+            TiforthExecutionColumnViewV2 {
+                physical_type: PHYSICAL_TYPE_UTF8,
+                null_bitmap: ptr::null(),
+                null_bitmap_bit_offset: 0,
+                row_offset: 0,
+                values: ptr::null(),
+                offsets: ptr::null(),
+                data: ptr::null(),
+                decimal128_words: ptr::null(),
+                decimal_precision_is_set: false,
+                decimal_precision: 0,
+                decimal_scale_is_set: false,
+                decimal_scale: 0,
+            },
+            TiforthExecutionColumnViewV2 {
+                physical_type: PHYSICAL_TYPE_INT64,
+                null_bitmap: ptr::null(),
+                null_bitmap_bit_offset: 0,
+                row_offset: 0,
+                values: ptr::null(),
+                offsets: ptr::null(),
+                data: ptr::null(),
+                decimal128_words: ptr::null(),
+                decimal_precision_is_set: false,
+                decimal_precision: 0,
+                decimal_scale_is_set: false,
+                decimal_scale: 0,
+            },
+        ];
+
+        Self {
+            key_null_bitmap,
+            key_offsets,
+            key_data,
+            payload_values,
+            payload_null_bitmap,
+            columns,
+            row_count: rows.len() as u32,
+        }
+    }
+
+    fn as_batch_view(&mut self, ownership_mode: u32) -> TiforthBatchViewV2 {
+        self.columns[0].null_bitmap = if self.key_null_bitmap.is_empty() {
+            ptr::null()
+        } else {
+            self.key_null_bitmap.as_ptr()
+        };
+        self.columns[0].offsets = self.key_offsets.as_ptr();
+        self.columns[0].data = if self.key_data.is_empty() {
+            ptr::null()
+        } else {
+            self.key_data.as_ptr()
+        };
+
+        self.columns[1].null_bitmap = if self.payload_null_bitmap.is_empty() {
+            ptr::null()
+        } else {
+            self.payload_null_bitmap.as_ptr()
+        };
+        self.columns[1].values = if self.payload_values.is_empty() {
+            ptr::null()
+        } else {
+            self.payload_values.as_ptr()
+        };
+
+        TiforthBatchViewV2 {
+            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
+            ownership_mode,
+            column_count: 2,
+            row_count: self.row_count,
+            columns: self.columns.as_ptr(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct AdapterRunResult {
     output: Vec<Option<String>>,
+    warning_count: u32,
+}
+
+#[derive(Clone)]
+struct JoinInputRow {
+    join_key: Option<String>,
+    payload: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JoinOutputRow {
+    build_payload: Option<i64>,
+    probe_payload: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JoinAdapterRunResult {
+    rows: Vec<JoinOutputRow>,
     warning_count: u32,
 }
 
@@ -609,6 +748,351 @@ fn run_adapter_cast_parallel(
     Ok(merged)
 }
 
+fn join_build_input_rows() -> Vec<JoinInputRow> {
+    vec![
+        JoinInputRow {
+            join_key: Some("k".to_string()),
+            payload: Some(10),
+        },
+        JoinInputRow {
+            join_key: Some("k".to_string()),
+            payload: Some(20),
+        },
+        JoinInputRow {
+            join_key: Some("x".to_string()),
+            payload: Some(30),
+        },
+        JoinInputRow {
+            join_key: None,
+            payload: Some(40),
+        },
+    ]
+}
+
+fn join_probe_input_rows() -> Vec<JoinInputRow> {
+    vec![
+        JoinInputRow {
+            join_key: Some("k".to_string()),
+            payload: Some(100),
+        },
+        JoinInputRow {
+            join_key: Some("x".to_string()),
+            payload: Some(200),
+        },
+        JoinInputRow {
+            join_key: Some("z".to_string()),
+            payload: Some(300),
+        },
+        JoinInputRow {
+            join_key: None,
+            payload: Some(400),
+        },
+    ]
+}
+
+fn compare_option_i64(lhs: Option<i64>, rhs: Option<i64>) -> cmp::Ordering {
+    match (lhs, rhs) {
+        (None, None) => cmp::Ordering::Equal,
+        (None, Some(_)) => cmp::Ordering::Less,
+        (Some(_), None) => cmp::Ordering::Greater,
+        (Some(lv), Some(rv)) => lv.cmp(&rv),
+    }
+}
+
+fn canonicalize_join_rows(mut rows: Vec<JoinOutputRow>) -> Vec<JoinOutputRow> {
+    rows.sort_by(|lhs, rhs| {
+        let build_cmp = compare_option_i64(lhs.build_payload, rhs.build_payload);
+        if build_cmp != cmp::Ordering::Equal {
+            return build_cmp;
+        }
+        compare_option_i64(lhs.probe_payload, rhs.probe_payload)
+    });
+    rows
+}
+
+fn append_join_rows(
+    output_batch: &TiforthBatchViewV2,
+    rows: &mut Vec<JoinOutputRow>,
+) -> Result<(), String> {
+    if output_batch.row_count == 0 {
+        return Ok(());
+    }
+    if output_batch.column_count != 2 {
+        return Err(format!(
+            "join output column_count={} expected 2",
+            output_batch.column_count
+        ));
+    }
+    if output_batch.columns.is_null() {
+        return Err("join output columns is null".to_string());
+    }
+
+    let columns = unsafe {
+        std::slice::from_raw_parts(output_batch.columns, output_batch.column_count as usize)
+    };
+    let build_column = &columns[0];
+    let probe_column = &columns[1];
+
+    if build_column.physical_type != PHYSICAL_TYPE_INT64 {
+        return Err(format!(
+            "build output physical_type={} expected {}",
+            build_column.physical_type, PHYSICAL_TYPE_INT64
+        ));
+    }
+    if probe_column.physical_type != PHYSICAL_TYPE_INT64 {
+        return Err(format!(
+            "probe output physical_type={} expected {}",
+            probe_column.physical_type, PHYSICAL_TYPE_INT64
+        ));
+    }
+    if build_column.values.is_null() || probe_column.values.is_null() {
+        return Err("join output values pointer is null".to_string());
+    }
+
+    let row_count = output_batch.row_count as usize;
+    let build_row_offset = build_column.row_offset as usize;
+    let probe_row_offset = probe_column.row_offset as usize;
+
+    let build_values =
+        unsafe { std::slice::from_raw_parts(build_column.values, build_row_offset + row_count) };
+    let probe_values =
+        unsafe { std::slice::from_raw_parts(probe_column.values, probe_row_offset + row_count) };
+
+    for row in 0..row_count {
+        let build_payload = if bitmap_is_valid(
+            build_column.null_bitmap,
+            build_column.null_bitmap_bit_offset,
+            row_count,
+            row,
+        ) {
+            Some(build_values[build_row_offset + row])
+        } else {
+            None
+        };
+        let probe_payload = if bitmap_is_valid(
+            probe_column.null_bitmap,
+            probe_column.null_bitmap_bit_offset,
+            row_count,
+            row,
+        ) {
+            Some(probe_values[probe_row_offset + row])
+        } else {
+            None
+        };
+        rows.push(JoinOutputRow {
+            build_payload,
+            probe_payload,
+        });
+    }
+
+    Ok(())
+}
+
+fn drain_join_continue_output(
+    api: &TiforthExecutionHostV2Api,
+    instance: *mut TiforthExecutionInstanceHandleV2,
+    status: &mut TiforthStatusV2,
+    result: &mut JoinAdapterRunResult,
+) -> Result<(), String> {
+    while status.kind == STATUS_KIND_OK && status.code == STATUS_CODE_MORE_OUTPUT_AVAILABLE {
+        let mut continued_output = TiforthBatchViewV2 {
+            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
+            ownership_mode: 0,
+            column_count: 0,
+            row_count: 0,
+            columns: ptr::null(),
+        };
+        unsafe {
+            (api.continue_output)(instance, status, &mut continued_output);
+        }
+        ensure_ok("continue_output", status)?;
+        result.warning_count += status.warning_count;
+        append_join_rows(&continued_output, &mut result.rows)?;
+    }
+
+    if status.code != STATUS_CODE_NONE {
+        return Err(format!(
+            "unexpected status code after continue_output drain: {}",
+            status.code
+        ));
+    }
+
+    Ok(())
+}
+
+fn run_adapter_inner_hash_join(
+    api: &TiforthExecutionHostV2Api,
+    partitions: usize,
+    ownership_mode: u32,
+) -> Result<JoinAdapterRunResult, String> {
+    let mut executable: *mut TiforthExecutionExecutableHandleV2 = ptr::null_mut();
+    let mut instance: *mut TiforthExecutionInstanceHandleV2 = ptr::null_mut();
+
+    let execution_result = (|| -> Result<JoinAdapterRunResult, String> {
+        let request = TiforthExecutionBuildRequestV2 {
+            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
+            plan_kind: PLAN_KIND_INNER_HASH_JOIN_UTF8_KEY_INT64_PAYLOAD,
+            ambient_requirement_mask: AMBIENT_REQUIREMENT_CHARSET
+                | AMBIENT_REQUIREMENT_DEFAULT_COLLATION,
+            sql_mode: 0,
+            session_charset: SESSION_CHARSET_UTF8MB4,
+            default_collation: DEFAULT_COLLATION_UTF8MB4_BIN,
+            decimal_precision_is_set: false,
+            decimal_precision: 0,
+            decimal_scale_is_set: false,
+            decimal_scale: 0,
+            max_block_size: 1,
+        };
+
+        let mut build_status = TiforthStatusV2::new();
+        unsafe {
+            (api.build)(&request, &mut build_status, &mut executable);
+        }
+        ensure_ok("build", &build_status)?;
+        if executable.is_null() {
+            return Err("build returned null executable".to_string());
+        }
+
+        let mut open_status = TiforthStatusV2::new();
+        unsafe {
+            (api.open)(executable, &mut open_status, &mut instance);
+        }
+        ensure_ok("open", &open_status)?;
+        if instance.is_null() {
+            return Err("open returned null instance".to_string());
+        }
+
+        let mut result = JoinAdapterRunResult {
+            rows: Vec::new(),
+            warning_count: 0,
+        };
+
+        let partition_count = cmp::max(1, partitions);
+        let mut retained_batches = Vec::new();
+        let mut drive_rows = |rows: &[JoinInputRow], input_id: u32| -> Result<(), String> {
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let chunk_size = cmp::max(1, (rows.len() + partition_count - 1) / partition_count);
+            for start in (0..rows.len()).step_by(chunk_size) {
+                let end = cmp::min(rows.len(), start + chunk_size);
+                let mut output_batch = TiforthBatchViewV2 {
+                    abi_version: EXECUTION_HOST_V2_ABI_VERSION,
+                    ownership_mode: 0,
+                    column_count: 0,
+                    row_count: 0,
+                    columns: ptr::null(),
+                };
+
+                if ownership_mode == BATCH_OWNERSHIP_FOREIGN_RETAINABLE {
+                    retained_batches.push(JoinBatchOwned::new(&rows[start..end]));
+                    let batch = retained_batches
+                        .last_mut()
+                        .ok_or_else(|| "missing retained join batch".to_string())?;
+                    let input_batch = batch.as_batch_view(ownership_mode);
+                    let mut drive_status = TiforthStatusV2::new();
+                    unsafe {
+                        (api.drive_input_batch)(
+                            instance,
+                            input_id,
+                            &input_batch,
+                            &mut drive_status,
+                            &mut output_batch,
+                        );
+                    }
+                    ensure_ok("drive_input_batch", &drive_status)?;
+                    result.warning_count += drive_status.warning_count;
+                    append_join_rows(&output_batch, &mut result.rows)?;
+                    drain_join_continue_output(api, instance, &mut drive_status, &mut result)?;
+                } else {
+                    let mut batch = JoinBatchOwned::new(&rows[start..end]);
+                    let input_batch = batch.as_batch_view(ownership_mode);
+                    let mut drive_status = TiforthStatusV2::new();
+                    unsafe {
+                        (api.drive_input_batch)(
+                            instance,
+                            input_id,
+                            &input_batch,
+                            &mut drive_status,
+                            &mut output_batch,
+                        );
+                    }
+                    ensure_ok("drive_input_batch", &drive_status)?;
+                    result.warning_count += drive_status.warning_count;
+                    append_join_rows(&output_batch, &mut result.rows)?;
+                    drain_join_continue_output(api, instance, &mut drive_status, &mut result)?;
+                }
+            }
+            Ok(())
+        };
+
+        let build_rows = join_build_input_rows();
+        let probe_rows = join_probe_input_rows();
+
+        drive_rows(&build_rows, INPUT_ID_BUILD)?;
+        let mut build_end_status = TiforthStatusV2::new();
+        unsafe {
+            (api.drive_end_of_input)(instance, INPUT_ID_BUILD, &mut build_end_status);
+        }
+        ensure_ok("drive_end_of_input(build)", &build_end_status)?;
+        drain_join_continue_output(api, instance, &mut build_end_status, &mut result)?;
+
+        drive_rows(&probe_rows, INPUT_ID_PROBE)?;
+        let mut probe_end_status = TiforthStatusV2::new();
+        unsafe {
+            (api.drive_end_of_input)(instance, INPUT_ID_PROBE, &mut probe_end_status);
+        }
+        ensure_ok("drive_end_of_input(probe)", &probe_end_status)?;
+        drain_join_continue_output(api, instance, &mut probe_end_status, &mut result)?;
+
+        let mut finish_status = TiforthStatusV2::new();
+        unsafe {
+            (api.finish)(instance, &mut finish_status);
+        }
+        ensure_ok("finish", &finish_status)?;
+
+        result.rows = canonicalize_join_rows(result.rows);
+        Ok(result)
+    })();
+
+    if !instance.is_null() {
+        unsafe { (api.release_instance)(instance) };
+    }
+    if !executable.is_null() {
+        unsafe { (api.release_executable)(executable) };
+    }
+
+    execution_result
+}
+
+fn donor_native_inner_hash_join_reference() -> (Vec<JoinOutputRow>, u32) {
+    let build_rows = join_build_input_rows();
+    let probe_rows = join_probe_input_rows();
+
+    let mut output = Vec::new();
+    for probe_row in &probe_rows {
+        let probe_key = match probe_row.join_key.as_ref() {
+            Some(key) => key,
+            None => continue,
+        };
+        for build_row in &build_rows {
+            let build_key = match build_row.join_key.as_ref() {
+                Some(key) => key,
+                None => continue,
+            };
+            if build_key != probe_key {
+                continue;
+            }
+            output.push(JoinOutputRow {
+                build_payload: build_row.payload,
+                probe_payload: probe_row.payload,
+            });
+        }
+    }
+
+    (canonicalize_join_rows(output), 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +1162,78 @@ mod tests {
         assert_eq!(serial.output, expected_rows);
         assert_eq!(parallel_borrow.output, expected_rows);
         assert_eq!(parallel_foreign.output, expected_rows);
+    }
+
+    #[test]
+    fn host_v2_inner_hash_join_serial_parallel_parity() {
+        let library_path = resolve_library_path().unwrap_or_else(|reason| {
+            panic!(
+                "Role: Coder-R145: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so join parity assertions execute ({reason})"
+            )
+        });
+
+        let api = match TiforthExecutionHostV2Api::load(&library_path) {
+            Ok(api) => api,
+            Err(reason) => {
+                panic!("failed to load host-v2 API: {reason}");
+            }
+        };
+
+        let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
+        assert_eq!(
+            expected_rows,
+            vec![
+                JoinOutputRow {
+                    build_payload: Some(10),
+                    probe_payload: Some(100),
+                },
+                JoinOutputRow {
+                    build_payload: Some(20),
+                    probe_payload: Some(100),
+                },
+                JoinOutputRow {
+                    build_payload: Some(30),
+                    probe_payload: Some(200),
+                },
+            ]
+        );
+        assert_eq!(expected_warning_count, 0);
+
+        let serial_borrow =
+            run_adapter_inner_hash_join(&api, 1, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
+                .expect("serial borrow join run should succeed");
+        let serial_foreign =
+            run_adapter_inner_hash_join(&api, 1, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
+                .expect("serial foreign-retainable join run should succeed");
+
+        assert_eq!(serial_borrow.warning_count, expected_warning_count);
+        assert_eq!(serial_foreign.warning_count, expected_warning_count);
+        assert_eq!(serial_borrow.rows, expected_rows);
+        assert_eq!(serial_foreign.rows, expected_rows);
+
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let library_path = library_path.clone();
+            handles.push(thread::spawn(
+                move || -> Result<JoinAdapterRunResult, String> {
+                    let api = TiforthExecutionHostV2Api::load(&library_path)?;
+                    let ownership_mode = if worker % 2 == 0 {
+                        BATCH_OWNERSHIP_BORROW_WITHIN_CALL
+                    } else {
+                        BATCH_OWNERSHIP_FOREIGN_RETAINABLE
+                    };
+                    run_adapter_inner_hash_join(&api, 2, ownership_mode)
+                },
+            ));
+        }
+
+        for handle in handles {
+            let result = handle
+                .join()
+                .expect("parallel join worker should not panic")
+                .expect("parallel join worker should succeed");
+            assert_eq!(result.warning_count, expected_warning_count);
+            assert_eq!(result.rows, expected_rows);
+        }
     }
 }
