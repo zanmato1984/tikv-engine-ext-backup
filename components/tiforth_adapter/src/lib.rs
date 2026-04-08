@@ -211,7 +211,8 @@ impl TiforthExecutionHostV2Api {
         #[cfg(not(feature = "linked-host-v2"))]
         {
             Err(
-                "build tiforth_adapter with --features linked-host-v2 and set \
+                "build tiforth_adapter with --features linked-host-v2 and set either \
+                 TIFORTH_FFI_C_LIBRARY=/abs/path/to/libtiforth_ffi_c.<so|dylib> or \
                  TIFORTH_FFI_C_LIB_DIR to the directory containing libtiforth_ffi_c"
                     .to_string(),
             )
