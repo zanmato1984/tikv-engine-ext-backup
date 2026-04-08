@@ -3,6 +3,10 @@ name = "tiforth_adapter"
 version = "0.0.1"
 edition = "2018"
 publish = false
+build = "build.rs"
+
+[features]
+default = []
+linked-host-v2 = []
 
 [dependencies]
-libloading = "0.7"

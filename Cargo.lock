@@ -4810,6 +4810,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiforth_adapter"
+version = "0.0.1"
+
+[[package]]
 name = "tikv"
 version = "5.1.0-alpha"
 dependencies = [
