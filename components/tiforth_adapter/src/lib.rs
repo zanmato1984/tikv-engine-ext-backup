@@ -1,729 +1,222 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::cmp;
-use std::os::raw::c_char;
-use std::ptr;
+use std::sync::Arc;
 use std::thread;
 
-const EXECUTION_HOST_V2_ABI_VERSION: u32 = 4;
-const PLAN_KIND_CAST_UTF8_TO_DECIMAL: u32 = 1;
-const PLAN_KIND_INNER_HASH_JOIN_UTF8_KEY_INT64_PAYLOAD: u32 = 2;
-const INPUT_ID_SCALAR: u32 = 0;
-const INPUT_ID_BUILD: u32 = 0;
-const INPUT_ID_PROBE: u32 = 1;
-const STATUS_KIND_OK: u32 = 0;
-const STATUS_KIND_PROTOCOL_ERROR: u32 = 5;
-const STATUS_CODE_NONE: u32 = 0;
-const STATUS_CODE_INSTANCE_FINISH_ONLY: u32 = 13;
-const STATUS_CODE_MORE_OUTPUT_AVAILABLE: u32 = 29;
-const PHYSICAL_TYPE_INT64: u32 = 1;
-const PHYSICAL_TYPE_UTF8: u32 = 2;
-const PHYSICAL_TYPE_DECIMAL128: u32 = 4;
-const BATCH_OWNERSHIP_BORROW_WITHIN_CALL: u32 = 1;
-const BATCH_OWNERSHIP_FOREIGN_RETAINABLE: u32 = 2;
-const AMBIENT_REQUIREMENT_SQL_MODE: u32 = 1u32 << 0;
-const AMBIENT_REQUIREMENT_CHARSET: u32 = 1u32 << 2;
-const AMBIENT_REQUIREMENT_DEFAULT_COLLATION: u32 = 1u32 << 3;
-const SQL_MODE_TRUNCATE_AS_WARNING: u32 = 2;
-const SESSION_CHARSET_UTF8MB4: u32 = 1;
-const DEFAULT_COLLATION_UTF8MB4_BIN: u32 = 1;
-const STATUS_MESSAGE_CAPACITY: usize = 256;
+use arrow_array::{Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use broken_pipeline::OpOutput;
+use tiforth_kernel::functions::{
+    CastMetadata, CastTarget, DecimalCastPolicy, ScalarExpr, ScalarFuncMetadata,
+    ScalarFunctionPlan, TipbScalarFuncSig,
+};
+use tiforth_kernel::operators::InnerHashJoinPlan;
+use tiforth_kernel::{BindEnvironment, SessionCharset, SessionCollation, SqlMode};
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TiforthExecutionBuildRequestV2 {
-    abi_version: u32,
-    plan_kind: u32,
-    ambient_requirement_mask: u32,
-    sql_mode: u32,
-    session_charset: u32,
-    default_collation: u32,
-    decimal_precision_is_set: bool,
-    decimal_precision: u8,
-    decimal_scale_is_set: bool,
-    decimal_scale: i8,
-    max_block_size: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TiforthExecutionColumnViewV2 {
-    physical_type: u32,
-    null_bitmap: *const u8,
-    null_bitmap_bit_offset: u32,
-    row_offset: u32,
-    values: *const i64,
-    offsets: *const i32,
-    data: *const u8,
-    decimal128_words: *const std::ffi::c_void,
-    decimal_precision_is_set: bool,
-    decimal_precision: u8,
-    decimal_scale_is_set: bool,
-    decimal_scale: i8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TiforthBatchViewV2 {
-    abi_version: u32,
-    ownership_mode: u32,
-    column_count: u32,
-    row_count: u32,
-    columns: *const TiforthExecutionColumnViewV2,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TiforthStatusV2 {
-    abi_version: u32,
-    kind: u32,
-    code: u32,
-    warning_count: u32,
-    message: [c_char; STATUS_MESSAGE_CAPACITY],
-}
-
-impl TiforthStatusV2 {
-    fn new() -> Self {
-        Self {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            kind: 0,
-            code: 0,
-            warning_count: 0,
-            message: [0; STATUS_MESSAGE_CAPACITY],
-        }
-    }
-
-    fn message_string(&self) -> String {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(self.message.as_ptr() as *const u8, STATUS_MESSAGE_CAPACITY)
-        };
-        let end = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).to_string()
-    }
-}
-
-#[repr(C)]
-struct TiforthExecutionExecutableHandleV2 {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-struct TiforthExecutionInstanceHandleV2 {
-    _private: [u8; 0],
-}
-
-type BuildFn = unsafe extern "C" fn(
-    *const TiforthExecutionBuildRequestV2,
-    *mut TiforthStatusV2,
-    *mut *mut TiforthExecutionExecutableHandleV2,
-);
-type OpenFn = unsafe extern "C" fn(
-    *const TiforthExecutionExecutableHandleV2,
-    *mut TiforthStatusV2,
-    *mut *mut TiforthExecutionInstanceHandleV2,
-);
-type DriveInputBatchFn = unsafe extern "C" fn(
-    *mut TiforthExecutionInstanceHandleV2,
-    u32,
-    *const TiforthBatchViewV2,
-    *mut TiforthStatusV2,
-    *mut TiforthBatchViewV2,
-);
-type DriveEndOfInputFn =
-    unsafe extern "C" fn(*mut TiforthExecutionInstanceHandleV2, u32, *mut TiforthStatusV2);
-type ContinueOutputFn = unsafe extern "C" fn(
-    *mut TiforthExecutionInstanceHandleV2,
-    *mut TiforthStatusV2,
-    *mut TiforthBatchViewV2,
-);
-type FinishFn = unsafe extern "C" fn(*mut TiforthExecutionInstanceHandleV2, *mut TiforthStatusV2);
-type ReleaseExecutableFn = unsafe extern "C" fn(*mut TiforthExecutionExecutableHandleV2);
-type ReleaseInstanceFn = unsafe extern "C" fn(*mut TiforthExecutionInstanceHandleV2);
-
-#[cfg(feature = "linked-host-v2")]
-extern "C" {
-    fn tiforth_execution_host_v2_build(
-        request: *const TiforthExecutionBuildRequestV2,
-        out_status: *mut TiforthStatusV2,
-        out_executable: *mut *mut TiforthExecutionExecutableHandleV2,
-    );
-    fn tiforth_execution_host_v2_open(
-        executable: *const TiforthExecutionExecutableHandleV2,
-        out_status: *mut TiforthStatusV2,
-        out_instance: *mut *mut TiforthExecutionInstanceHandleV2,
-    );
-    fn tiforth_execution_host_v2_drive_input_batch(
-        instance: *mut TiforthExecutionInstanceHandleV2,
-        input_id: u32,
-        input: *const TiforthBatchViewV2,
-        out_status: *mut TiforthStatusV2,
-        out_output: *mut TiforthBatchViewV2,
-    );
-    fn tiforth_execution_host_v2_drive_end_of_input(
-        instance: *mut TiforthExecutionInstanceHandleV2,
-        input_id: u32,
-        out_status: *mut TiforthStatusV2,
-    );
-    fn tiforth_execution_host_v2_continue_output(
-        instance: *mut TiforthExecutionInstanceHandleV2,
-        out_status: *mut TiforthStatusV2,
-        out_output: *mut TiforthBatchViewV2,
-    );
-    fn tiforth_execution_host_v2_finish(
-        instance: *mut TiforthExecutionInstanceHandleV2,
-        out_status: *mut TiforthStatusV2,
-    );
-    fn tiforth_execution_host_v2_release_executable(
-        executable: *mut TiforthExecutionExecutableHandleV2,
-    );
-    fn tiforth_execution_host_v2_release_instance(instance: *mut TiforthExecutionInstanceHandleV2);
-}
-
-struct TiforthExecutionHostV2Api {
-    build: BuildFn,
-    open: OpenFn,
-    drive_input_batch: DriveInputBatchFn,
-    drive_end_of_input: DriveEndOfInputFn,
-    continue_output: ContinueOutputFn,
-    finish: FinishFn,
-    release_executable: ReleaseExecutableFn,
-    release_instance: ReleaseInstanceFn,
-}
-
-impl TiforthExecutionHostV2Api {
-    fn load() -> Result<Self, String> {
-        #[cfg(feature = "linked-host-v2")]
-        {
-            Ok(Self {
-                build: tiforth_execution_host_v2_build,
-                open: tiforth_execution_host_v2_open,
-                drive_input_batch: tiforth_execution_host_v2_drive_input_batch,
-                drive_end_of_input: tiforth_execution_host_v2_drive_end_of_input,
-                continue_output: tiforth_execution_host_v2_continue_output,
-                finish: tiforth_execution_host_v2_finish,
-                release_executable: tiforth_execution_host_v2_release_executable,
-                release_instance: tiforth_execution_host_v2_release_instance,
-            })
-        }
-        #[cfg(not(feature = "linked-host-v2"))]
-        {
-            Err(
-                "build tiforth_adapter with --features linked-host-v2 and set either \
-                 TIFORTH_FFI_C_LIBRARY=/abs/path/to/libtiforth_ffi_c.<so|dylib> or \
-                 TIFORTH_FFI_C_LIB_DIR to the directory containing libtiforth_ffi_c"
-                    .to_string(),
-            )
-        }
-    }
-}
-
-struct Utf8BatchOwned {
-    null_bitmap: Vec<u8>,
-    offsets: Vec<i32>,
-    data: Vec<u8>,
-    column: TiforthExecutionColumnViewV2,
-    row_count: u32,
-}
-
-impl Utf8BatchOwned {
-    fn new(rows: &[Option<&str>]) -> Self {
-        let mut null_bitmap = vec![0u8; (rows.len() + 7) / 8];
-        let mut offsets = Vec::with_capacity(rows.len() + 1);
-        let mut data = Vec::new();
-
-        offsets.push(0);
-        for (index, value) in rows.iter().enumerate() {
-            if let Some(value) = value {
-                null_bitmap[index / 8] |= 1u8 << (index % 8);
-                data.extend_from_slice(value.as_bytes());
-            }
-            offsets.push(data.len() as i32);
-        }
-
-        Self {
-            null_bitmap,
-            offsets,
-            data,
-            column: TiforthExecutionColumnViewV2 {
-                physical_type: PHYSICAL_TYPE_UTF8,
-                null_bitmap: ptr::null(),
-                null_bitmap_bit_offset: 0,
-                row_offset: 0,
-                values: ptr::null(),
-                offsets: ptr::null(),
-                data: ptr::null(),
-                decimal128_words: ptr::null(),
-                decimal_precision_is_set: false,
-                decimal_precision: 0,
-                decimal_scale_is_set: false,
-                decimal_scale: 0,
-            },
-            row_count: rows.len() as u32,
-        }
-    }
-
-    fn as_batch_view(&mut self, ownership_mode: u32) -> TiforthBatchViewV2 {
-        self.column.null_bitmap = if self.null_bitmap.is_empty() {
-            ptr::null()
-        } else {
-            self.null_bitmap.as_ptr()
-        };
-        self.column.offsets = self.offsets.as_ptr();
-        self.column.data = if self.data.is_empty() {
-            ptr::null()
-        } else {
-            self.data.as_ptr()
-        };
-
-        TiforthBatchViewV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            ownership_mode,
-            column_count: 1,
-            row_count: self.row_count,
-            columns: &self.column,
-        }
-    }
-}
-
-struct JoinBatchOwned {
-    key_null_bitmap: Vec<u8>,
-    key_offsets: Vec<i32>,
-    key_data: Vec<u8>,
-    payload_values: Vec<i64>,
-    payload_null_bitmap: Vec<u8>,
-    columns: [TiforthExecutionColumnViewV2; 2],
-    row_count: u32,
-}
-
-impl JoinBatchOwned {
-    fn new(rows: &[JoinInputRow]) -> Self {
-        let mut key_null_bitmap = vec![0u8; (rows.len() + 7) / 8];
-        let mut key_offsets = Vec::with_capacity(rows.len() + 1);
-        let mut key_data = Vec::new();
-        key_offsets.push(0);
-
-        let mut payload_values = Vec::with_capacity(rows.len());
-        let mut payload_null_bitmap = vec![0u8; (rows.len() + 7) / 8];
-
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(join_key) = &row.join_key {
-                key_null_bitmap[index / 8] |= 1u8 << (index % 8);
-                key_data.extend_from_slice(join_key.as_bytes());
-            }
-            key_offsets.push(key_data.len() as i32);
-
-            if let Some(payload) = row.payload {
-                payload_null_bitmap[index / 8] |= 1u8 << (index % 8);
-                payload_values.push(payload);
-            } else {
-                payload_values.push(0);
-            }
-        }
-
-        let columns = [
-            TiforthExecutionColumnViewV2 {
-                physical_type: PHYSICAL_TYPE_UTF8,
-                null_bitmap: ptr::null(),
-                null_bitmap_bit_offset: 0,
-                row_offset: 0,
-                values: ptr::null(),
-                offsets: ptr::null(),
-                data: ptr::null(),
-                decimal128_words: ptr::null(),
-                decimal_precision_is_set: false,
-                decimal_precision: 0,
-                decimal_scale_is_set: false,
-                decimal_scale: 0,
-            },
-            TiforthExecutionColumnViewV2 {
-                physical_type: PHYSICAL_TYPE_INT64,
-                null_bitmap: ptr::null(),
-                null_bitmap_bit_offset: 0,
-                row_offset: 0,
-                values: ptr::null(),
-                offsets: ptr::null(),
-                data: ptr::null(),
-                decimal128_words: ptr::null(),
-                decimal_precision_is_set: false,
-                decimal_precision: 0,
-                decimal_scale_is_set: false,
-                decimal_scale: 0,
-            },
-        ];
-
-        Self {
-            key_null_bitmap,
-            key_offsets,
-            key_data,
-            payload_values,
-            payload_null_bitmap,
-            columns,
-            row_count: rows.len() as u32,
-        }
-    }
-
-    fn as_batch_view(&mut self, ownership_mode: u32) -> TiforthBatchViewV2 {
-        self.columns[0].null_bitmap = if self.key_null_bitmap.is_empty() {
-            ptr::null()
-        } else {
-            self.key_null_bitmap.as_ptr()
-        };
-        self.columns[0].offsets = self.key_offsets.as_ptr();
-        self.columns[0].data = if self.key_data.is_empty() {
-            ptr::null()
-        } else {
-            self.key_data.as_ptr()
-        };
-
-        self.columns[1].null_bitmap = if self.payload_null_bitmap.is_empty() {
-            ptr::null()
-        } else {
-            self.payload_null_bitmap.as_ptr()
-        };
-        self.columns[1].values = if self.payload_values.is_empty() {
-            ptr::null()
-        } else {
-            self.payload_values.as_ptr()
-        };
-
-        TiforthBatchViewV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            ownership_mode,
-            column_count: 2,
-            row_count: self.row_count,
-            columns: self.columns.as_ptr(),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AdapterRunResult {
     output: Vec<Option<String>>,
     warning_count: u32,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct JoinInputRow {
     join_key: Option<String>,
     payload: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct JoinOutputRow {
     build_payload: Option<i64>,
     probe_payload: Option<i64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct JoinAdapterRunResult {
     rows: Vec<JoinOutputRow>,
     warning_count: u32,
 }
 
-fn ensure_ok(step: &str, status: &TiforthStatusV2) -> Result<(), String> {
-    if status.kind == STATUS_KIND_OK {
-        return Ok(());
-    }
-
-    Err(format!(
-        "{step} failed: kind={} code={} warning_count={} message={}",
-        status.kind,
-        status.code,
-        status.warning_count,
-        status.message_string()
-    ))
+fn cast_input_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "source",
+        DataType::Utf8,
+        true,
+    )]))
 }
 
-fn bitmap_is_valid(bitmap: *const u8, bit_offset: u32, row_count: usize, row: usize) -> bool {
-    if bitmap.is_null() || row_count == 0 {
-        return true;
-    }
-    let total_bits = bit_offset as usize + row_count;
-    let bytes = unsafe { std::slice::from_raw_parts(bitmap, (total_bits + 7) / 8) };
-    let bit_index = bit_offset as usize + row;
-    (bytes[bit_index / 8] & (1u8 << (bit_index % 8))) != 0
+fn cast_output_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "as_decimal",
+        DataType::Decimal128(10, 2),
+        true,
+    )]))
 }
 
-fn format_decimal_i128(value: i128, scale: i8) -> String {
-    let scale = if scale <= 0 { 0usize } else { scale as usize };
-    let negative = value < 0;
-    let magnitude = if negative {
-        value.wrapping_neg() as u128
-    } else {
-        value as u128
-    };
+fn cast_expression() -> ScalarExpr {
+    ScalarExpr::scalar_func_with_metadata(
+        TipbScalarFuncSig::CAST_STRING_AS_DECIMAL,
+        vec![ScalarExpr::column_ref(0)],
+        ScalarFuncMetadata::Cast(CastMetadata {
+            target: CastTarget::Decimal {
+                precision: Some(10),
+                scale: Some(2),
+                policy: DecimalCastPolicy::RoundHalfUpWarnOnScaleLossErrorOnOverflow,
+            },
+            explicit_collation: None,
+        }),
+    )
+}
 
-    let mut digits = magnitude.to_string();
+fn cast_bind_environment() -> BindEnvironment {
+    BindEnvironment::default().with_sql_mode(SqlMode::TruncateAsWarning)
+}
+
+fn build_cast_plan() -> Result<ScalarFunctionPlan, String> {
+    ScalarFunctionPlan::try_new(
+        1,
+        cast_input_schema(),
+        cast_expression(),
+        cast_output_schema(),
+        cast_bind_environment(),
+    )
+    .map_err(|error| format!("cast plan build failed: {error:?}"))
+}
+
+fn format_decimal128(value: i128, scale: i8) -> String {
     if scale == 0 {
-        return if negative {
-            format!("-{digits}")
-        } else {
-            digits
-        };
+        return value.to_string();
     }
 
+    let negative = value.is_negative();
+    let mut digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
     if digits.len() <= scale {
-        let padding = scale - digits.len() + 1;
-        digits = "0".repeat(padding) + &digits;
+        digits = format!("{}{}", "0".repeat(scale + 1 - digits.len()), digits);
     }
+    let split_at = digits.len() - scale;
+    let whole = &digits[..split_at];
+    let fractional = &digits[split_at..];
 
-    let split = digits.len() - scale;
     if negative {
-        format!("-{}.{}", &digits[..split], &digits[split..])
+        format!("-{whole}.{fractional}")
     } else {
-        format!("{}.{}", &digits[..split], &digits[split..])
+        format!("{whole}.{fractional}")
     }
 }
 
-fn decode_output_rows(
-    column: &TiforthExecutionColumnViewV2,
-    row_count: usize,
+fn decode_decimal_output_strings(
+    batch: &RecordBatch,
+    index: usize,
 ) -> Result<Vec<Option<String>>, String> {
-    if column.physical_type != PHYSICAL_TYPE_DECIMAL128 {
-        return Err(format!(
-            "output column type {} is not Decimal128",
-            column.physical_type
-        ));
-    }
-    if column.decimal128_words.is_null() {
-        return Err("output decimal128_words is null".to_string());
-    }
-
-    let row_offset = column.row_offset as usize;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            column.decimal128_words as *const u8,
-            (row_offset + row_count) * std::mem::size_of::<i128>(),
-        )
-    };
-
-    let mut rows = Vec::with_capacity(row_count);
-    for row in 0..row_count {
-        if !bitmap_is_valid(
-            column.null_bitmap,
-            column.null_bitmap_bit_offset,
-            row_count,
-            row,
-        ) {
-            rows.push(None);
-            continue;
-        }
-
-        let index = row_offset + row;
-        let start = index * std::mem::size_of::<i128>();
-        let end = start + std::mem::size_of::<i128>();
-        let mut word = [0u8; 16];
-        word.copy_from_slice(&bytes[start..end]);
-        let raw = i128::from_le_bytes(word);
-        rows.push(Some(format_decimal_i128(raw, column.decimal_scale)));
-    }
-
-    Ok(rows)
-}
-
-fn run_adapter_cast(
-    api: &TiforthExecutionHostV2Api,
-    input: &[Option<&str>],
-    partitions: usize,
-    ownership_mode: u32,
-) -> Result<AdapterRunResult, String> {
-    let mut executable: *mut TiforthExecutionExecutableHandleV2 = ptr::null_mut();
-    let mut instance: *mut TiforthExecutionInstanceHandleV2 = ptr::null_mut();
-
-    let execution_result = (|| -> Result<AdapterRunResult, String> {
-        let request = TiforthExecutionBuildRequestV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            plan_kind: PLAN_KIND_CAST_UTF8_TO_DECIMAL,
-            ambient_requirement_mask: AMBIENT_REQUIREMENT_SQL_MODE,
-            sql_mode: SQL_MODE_TRUNCATE_AS_WARNING,
-            session_charset: 0,
-            default_collation: 0,
-            decimal_precision_is_set: true,
-            decimal_precision: 10,
-            decimal_scale_is_set: true,
-            decimal_scale: 2,
-            max_block_size: 0,
-        };
-
-        let mut build_status = TiforthStatusV2::new();
-        unsafe {
-            (api.build)(&request, &mut build_status, &mut executable);
-        }
-        ensure_ok("build", &build_status)?;
-        if executable.is_null() {
-            return Err("build returned null executable".to_string());
-        }
-
-        let mut open_status = TiforthStatusV2::new();
-        unsafe {
-            (api.open)(executable, &mut open_status, &mut instance);
-        }
-        ensure_ok("open", &open_status)?;
-        if instance.is_null() {
-            return Err("open returned null instance".to_string());
-        }
-
-        let mut result = AdapterRunResult {
-            output: Vec::new(),
-            warning_count: 0,
-        };
-
-        let partition_count = cmp::max(1, partitions);
-        let chunk_size = cmp::max(1, (input.len() + partition_count - 1) / partition_count);
-        let mut retained_batches = Vec::new();
-
-        for start in (0..input.len()).step_by(chunk_size) {
-            let end = cmp::min(input.len(), start + chunk_size);
-            let rows = &input[start..end];
-
-            let mut output_batch = TiforthBatchViewV2 {
-                abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-                ownership_mode: 0,
-                column_count: 0,
-                row_count: 0,
-                columns: ptr::null(),
-            };
-
-            if ownership_mode == BATCH_OWNERSHIP_FOREIGN_RETAINABLE {
-                retained_batches.push(Utf8BatchOwned::new(rows));
-                let batch = retained_batches
-                    .last_mut()
-                    .ok_or_else(|| "missing retained batch".to_string())?;
-                let input_batch = batch.as_batch_view(ownership_mode);
-
-                let mut drive_status = TiforthStatusV2::new();
-                unsafe {
-                    (api.drive_input_batch)(
-                        instance,
-                        INPUT_ID_SCALAR,
-                        &input_batch,
-                        &mut drive_status,
-                        &mut output_batch,
-                    );
-                }
-                ensure_ok("drive_input_batch", &drive_status)?;
-                result.warning_count += drive_status.warning_count;
-            } else {
-                let mut batch = Utf8BatchOwned::new(rows);
-                let input_batch = batch.as_batch_view(ownership_mode);
-
-                let mut drive_status = TiforthStatusV2::new();
-                unsafe {
-                    (api.drive_input_batch)(
-                        instance,
-                        INPUT_ID_SCALAR,
-                        &input_batch,
-                        &mut drive_status,
-                        &mut output_batch,
-                    );
-                }
-                ensure_ok("drive_input_batch", &drive_status)?;
-                result.warning_count += drive_status.warning_count;
-            }
-
-            if output_batch.row_count == 0 {
-                continue;
-            }
-            if output_batch.column_count != 1 {
-                return Err(format!(
-                    "drive_input_batch output column_count={} expected 1",
-                    output_batch.column_count
-                ));
-            }
-            if output_batch.columns.is_null() {
-                return Err("drive_input_batch output columns is null".to_string());
-            }
-
-            let rows = decode_output_rows(
-                unsafe { &*output_batch.columns },
-                output_batch.row_count as usize,
-            )?;
-            result.output.extend(rows);
-        }
-
-        let mut end_status = TiforthStatusV2::new();
-        unsafe {
-            (api.drive_end_of_input)(instance, INPUT_ID_SCALAR, &mut end_status);
-        }
-        ensure_ok("drive_end_of_input", &end_status)?;
-
-        let mut continue_status = TiforthStatusV2::new();
-        let mut continue_output = TiforthBatchViewV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            ownership_mode: 0,
-            column_count: 0,
-            row_count: 0,
-            columns: ptr::null(),
-        };
-        unsafe {
-            (api.continue_output)(instance, &mut continue_status, &mut continue_output);
-        }
-        if !(continue_status.kind == STATUS_KIND_PROTOCOL_ERROR
-            && continue_status.code == STATUS_CODE_INSTANCE_FINISH_ONLY)
-        {
+    let scale = match batch.schema().fields()[index].data_type() {
+        DataType::Decimal128(_, scale) => *scale,
+        actual => {
             return Err(format!(
-                "continue_output failed unexpectedly: kind={} code={} message={}",
-                continue_status.kind,
-                continue_status.code,
-                continue_status.message_string()
+                "expected decimal128 output field at index {index}, got {actual:?}"
             ));
         }
-        if continue_output.row_count != 0 || continue_output.column_count != 0 {
-            return Err(
-                "continue_output returned rows for scalar CAST protocol error, expected empty output"
-                    .to_string(),
-            );
+    };
+
+    let array = batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .ok_or_else(|| "decimal output column is not Decimal128Array".to_string())?;
+
+    let mut values = Vec::with_capacity(array.len());
+    for offset in 0..array.len() {
+        if array.is_null(offset) {
+            values.push(None);
+        } else {
+            values.push(Some(format_decimal128(array.value(offset), scale)));
         }
-
-        let mut finish_status = TiforthStatusV2::new();
-        unsafe {
-            (api.finish)(instance, &mut finish_status);
-        }
-        ensure_ok("finish", &finish_status)?;
-
-        Ok(result)
-    })();
-
-    if !instance.is_null() {
-        unsafe { (api.release_instance)(instance) };
-    }
-    if !executable.is_null() {
-        unsafe { (api.release_executable)(executable) };
     }
 
-    execution_result
+    Ok(values)
+}
+
+fn run_adapter_cast_chunk(
+    plan: &ScalarFunctionPlan,
+    rows: &[Option<String>],
+) -> Result<AdapterRunResult, String> {
+    let input_column = Arc::new(StringArray::from(rows.to_vec()));
+    let batch = RecordBatch::try_new(cast_input_schema(), vec![input_column])
+        .map_err(|error| format!("cast input batch build failed: {error}"))?;
+
+    let run = plan
+        .execute(&batch)
+        .map_err(|error| format!("cast run failed: {error:?}"))?;
+
+    if run.warnings.len() > u32::MAX as usize {
+        return Err("cast warning_count does not fit into u32".to_string());
+    }
+    let warning_count = run.warnings.len() as u32;
+
+    Ok(AdapterRunResult {
+        output: decode_decimal_output_strings(&run.output, 0)?,
+        warning_count,
+    })
+}
+
+fn run_adapter_cast(input: &[Option<&str>], partitions: usize) -> Result<AdapterRunResult, String> {
+    let owned_input: Vec<Option<String>> =
+        input.iter().map(|value| value.map(str::to_owned)).collect();
+
+    if owned_input.is_empty() {
+        return run_adapter_cast_chunk(&build_cast_plan()?, &owned_input);
+    }
+
+    let partition_count = cmp::max(1, partitions);
+    let chunk_size = cmp::max(
+        1,
+        (owned_input.len() + partition_count - 1) / partition_count,
+    );
+    let plan = build_cast_plan()?;
+
+    let mut merged = AdapterRunResult {
+        output: Vec::new(),
+        warning_count: 0,
+    };
+
+    for start in (0..owned_input.len()).step_by(chunk_size) {
+        let end = cmp::min(owned_input.len(), start + chunk_size);
+        let chunk = &owned_input[start..end];
+        let chunk_result = run_adapter_cast_chunk(&plan, chunk)?;
+        merged.warning_count += chunk_result.warning_count;
+        merged.output.extend(chunk_result.output);
+    }
+
+    Ok(merged)
 }
 
 fn run_adapter_cast_parallel(
     input: &[Option<&str>],
     partitions: usize,
-    ownership_mode: u32,
 ) -> Result<AdapterRunResult, String> {
-    if input.is_empty() {
-        let api = TiforthExecutionHostV2Api::load()?;
-        return run_adapter_cast(&api, input, 1, ownership_mode);
+    let owned_input: Vec<Option<String>> =
+        input.iter().map(|value| value.map(str::to_owned)).collect();
+
+    if owned_input.is_empty() {
+        return run_adapter_cast_chunk(&build_cast_plan()?, &owned_input);
     }
 
     let partition_count = cmp::max(1, partitions);
-    let chunk_size = cmp::max(1, (input.len() + partition_count - 1) / partition_count);
+    let chunk_size = cmp::max(
+        1,
+        (owned_input.len() + partition_count - 1) / partition_count,
+    );
+
     let mut handles = Vec::new();
-
-    for (partition_index, start) in (0..input.len()).step_by(chunk_size).enumerate() {
-        let end = cmp::min(input.len(), start + chunk_size);
-        let chunk: Vec<Option<String>> = input[start..end]
-            .iter()
-            .map(|value| value.map(str::to_owned))
-            .collect();
-
+    for (partition_index, start) in (0..owned_input.len()).step_by(chunk_size).enumerate() {
+        let end = cmp::min(owned_input.len(), start + chunk_size);
+        let chunk = owned_input[start..end].to_vec();
         handles.push(thread::spawn(
             move || -> Result<(usize, AdapterRunResult), String> {
-                let api = TiforthExecutionHostV2Api::load()?;
-                let borrowed: Vec<Option<&str>> =
-                    chunk.iter().map(|value| value.as_deref()).collect();
-                let result = run_adapter_cast(&api, &borrowed, 1, ownership_mode)?;
+                let plan = build_cast_plan()?;
+                let result = run_adapter_cast_chunk(&plan, &chunk)?;
                 Ok((partition_index, result))
             },
         ));
@@ -731,10 +224,11 @@ fn run_adapter_cast_parallel(
 
     let mut partition_results: Vec<Option<AdapterRunResult>> = Vec::with_capacity(handles.len());
     partition_results.resize_with(handles.len(), || None);
+
     for handle in handles {
         let joined = handle
             .join()
-            .map_err(|_| "parallel adapter worker panicked".to_string())?;
+            .map_err(|_| "parallel CAST worker panicked".to_string())?;
         let (partition_index, result) = joined?;
         partition_results[partition_index] = Some(result);
     }
@@ -743,12 +237,14 @@ fn run_adapter_cast_parallel(
         output: Vec::new(),
         warning_count: 0,
     };
+
     for partition_result in partition_results {
-        let partition_result = partition_result
-            .ok_or_else(|| "missing parallel adapter partition result".to_string())?;
+        let partition_result =
+            partition_result.ok_or_else(|| "missing parallel CAST partition result".to_string())?;
         merged.warning_count += partition_result.warning_count;
         merged.output.extend(partition_result.output);
     }
+
     Ok(merged)
 }
 
@@ -814,74 +310,153 @@ fn canonicalize_join_rows(mut rows: Vec<JoinOutputRow>) -> Vec<JoinOutputRow> {
     rows
 }
 
-fn append_join_rows(
-    output_batch: &TiforthBatchViewV2,
+fn build_join_schema(prefix: &str) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(format!("{prefix}_key"), DataType::Utf8, true),
+        Field::new(format!("{prefix}_payload"), DataType::Int64, true),
+    ]))
+}
+
+fn join_output_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("build_payload", DataType::Int64, true),
+        Field::new("probe_payload", DataType::Int64, true),
+    ]))
+}
+
+fn join_bind_environment() -> BindEnvironment {
+    BindEnvironment::default()
+        .with_text_collation(SessionCharset::Utf8mb4, SessionCollation::Utf8mb4Bin)
+}
+
+fn build_join_plan() -> Result<InnerHashJoinPlan, String> {
+    InnerHashJoinPlan::try_new(
+        2,
+        build_join_schema("build"),
+        build_join_schema("probe"),
+        0,
+        0,
+        vec![1],
+        vec![1],
+        join_output_schema(),
+        join_bind_environment(),
+    )
+    .map_err(|error| format!("join plan build failed: {error:?}"))
+}
+
+fn join_input_batch(schema: SchemaRef, rows: &[JoinInputRow]) -> Result<RecordBatch, String> {
+    let key_values: Vec<Option<String>> = rows.iter().map(|row| row.join_key.clone()).collect();
+    let payload_values: Vec<Option<i64>> = rows.iter().map(|row| row.payload).collect();
+
+    let key_array: ArrayRef = Arc::new(StringArray::from(key_values));
+    let payload_array: ArrayRef = Arc::new(Int64Array::from(payload_values));
+
+    RecordBatch::try_new(schema, vec![key_array, payload_array])
+        .map_err(|error| format!("join input batch build failed: {error}"))
+}
+
+fn expect_pipe_sink_needs_more(step: &str, output: OpOutput<RecordBatch>) -> Result<(), String> {
+    match output {
+        OpOutput::PipeSinkNeedsMore => Ok(()),
+        OpOutput::SourcePipeHasMore(_) => Err(format!(
+            "{step} returned SourcePipeHasMore, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::PipeEven(_) => Err(format!(
+            "{step} returned PipeEven, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::Finished(_) => Err(format!(
+            "{step} returned Finished, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::Blocked(_) => Err(format!(
+            "{step} returned Blocked, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::PipeYield => Err(format!(
+            "{step} returned PipeYield, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::PipeYieldBack => Err(format!(
+            "{step} returned PipeYieldBack, expected PipeSinkNeedsMore"
+        )),
+        OpOutput::Cancelled => Err(format!(
+            "{step} returned Cancelled, expected PipeSinkNeedsMore"
+        )),
+    }
+}
+
+fn expect_pipe_even(step: &str, output: OpOutput<RecordBatch>) -> Result<RecordBatch, String> {
+    match output {
+        OpOutput::PipeEven(batch) => Ok(batch),
+        OpOutput::SourcePipeHasMore(_) => Err(format!(
+            "{step} returned SourcePipeHasMore, expected PipeEven"
+        )),
+        OpOutput::PipeSinkNeedsMore => Err(format!(
+            "{step} returned PipeSinkNeedsMore, expected PipeEven"
+        )),
+        OpOutput::Finished(_) => Err(format!("{step} returned Finished, expected PipeEven")),
+        OpOutput::Blocked(_) => Err(format!("{step} returned Blocked, expected PipeEven")),
+        OpOutput::PipeYield => Err(format!("{step} returned PipeYield, expected PipeEven")),
+        OpOutput::PipeYieldBack => Err(format!("{step} returned PipeYieldBack, expected PipeEven")),
+        OpOutput::Cancelled => Err(format!("{step} returned Cancelled, expected PipeEven")),
+    }
+}
+
+fn expect_finished_none(step: &str, output: OpOutput<RecordBatch>) -> Result<(), String> {
+    match output {
+        OpOutput::Finished(None) => Ok(()),
+        OpOutput::Finished(Some(_)) => Err(format!(
+            "{step} returned Finished(Some), expected Finished(None)"
+        )),
+        OpOutput::SourcePipeHasMore(_) => Err(format!(
+            "{step} returned SourcePipeHasMore, expected Finished(None)"
+        )),
+        OpOutput::PipeEven(_) => Err(format!("{step} returned PipeEven, expected Finished(None)")),
+        OpOutput::PipeSinkNeedsMore => Err(format!(
+            "{step} returned PipeSinkNeedsMore, expected Finished(None)"
+        )),
+        OpOutput::Blocked(_) => Err(format!("{step} returned Blocked, expected Finished(None)")),
+        OpOutput::PipeYield => Err(format!(
+            "{step} returned PipeYield, expected Finished(None)"
+        )),
+        OpOutput::PipeYieldBack => Err(format!(
+            "{step} returned PipeYieldBack, expected Finished(None)"
+        )),
+        OpOutput::Cancelled => Err(format!(
+            "{step} returned Cancelled, expected Finished(None)"
+        )),
+    }
+}
+
+fn append_join_output_rows(
+    batch: &RecordBatch,
     rows: &mut Vec<JoinOutputRow>,
 ) -> Result<(), String> {
-    if output_batch.row_count == 0 {
-        return Ok(());
-    }
-    if output_batch.column_count != 2 {
+    if batch.num_columns() != 2 {
         return Err(format!(
             "join output column_count={} expected 2",
-            output_batch.column_count
+            batch.num_columns()
         ));
     }
-    if output_batch.columns.is_null() {
-        return Err("join output columns is null".to_string());
-    }
 
-    let columns = unsafe {
-        std::slice::from_raw_parts(output_batch.columns, output_batch.column_count as usize)
-    };
-    let build_column = &columns[0];
-    let probe_column = &columns[1];
+    let build = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| "join build output column is not Int64Array".to_string())?;
+    let probe = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| "join probe output column is not Int64Array".to_string())?;
 
-    if build_column.physical_type != PHYSICAL_TYPE_INT64 {
-        return Err(format!(
-            "build output physical_type={} expected {}",
-            build_column.physical_type, PHYSICAL_TYPE_INT64
-        ));
-    }
-    if probe_column.physical_type != PHYSICAL_TYPE_INT64 {
-        return Err(format!(
-            "probe output physical_type={} expected {}",
-            probe_column.physical_type, PHYSICAL_TYPE_INT64
-        ));
-    }
-    if build_column.values.is_null() || probe_column.values.is_null() {
-        return Err("join output values pointer is null".to_string());
-    }
-
-    let row_count = output_batch.row_count as usize;
-    let build_row_offset = build_column.row_offset as usize;
-    let probe_row_offset = probe_column.row_offset as usize;
-
-    let build_values =
-        unsafe { std::slice::from_raw_parts(build_column.values, build_row_offset + row_count) };
-    let probe_values =
-        unsafe { std::slice::from_raw_parts(probe_column.values, probe_row_offset + row_count) };
-
-    for row in 0..row_count {
-        let build_payload = if bitmap_is_valid(
-            build_column.null_bitmap,
-            build_column.null_bitmap_bit_offset,
-            row_count,
-            row,
-        ) {
-            Some(build_values[build_row_offset + row])
-        } else {
+    for row in 0..batch.num_rows() {
+        let build_payload = if build.is_null(row) {
             None
+        } else {
+            Some(build.value(row))
         };
-        let probe_payload = if bitmap_is_valid(
-            probe_column.null_bitmap,
-            probe_column.null_bitmap_bit_offset,
-            row_count,
-            row,
-        ) {
-            Some(probe_values[probe_row_offset + row])
-        } else {
+        let probe_payload = if probe.is_null(row) {
             None
+        } else {
+            Some(probe.value(row))
         };
         rows.push(JoinOutputRow {
             build_payload,
@@ -892,184 +467,63 @@ fn append_join_rows(
     Ok(())
 }
 
-fn drain_join_continue_output(
-    api: &TiforthExecutionHostV2Api,
-    instance: *mut TiforthExecutionInstanceHandleV2,
-    status: &mut TiforthStatusV2,
-    result: &mut JoinAdapterRunResult,
-) -> Result<(), String> {
-    while status.kind == STATUS_KIND_OK && status.code == STATUS_CODE_MORE_OUTPUT_AVAILABLE {
-        let mut continued_output = TiforthBatchViewV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            ownership_mode: 0,
-            column_count: 0,
-            row_count: 0,
-            columns: ptr::null(),
-        };
-        unsafe {
-            (api.continue_output)(instance, status, &mut continued_output);
+fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunResult, String> {
+    let plan = build_join_plan()?;
+    let execution = plan.execution();
+
+    let build_rows = join_build_input_rows();
+    let probe_rows = join_probe_input_rows();
+    let partition_count = cmp::max(1, partitions);
+
+    let mut result = JoinAdapterRunResult {
+        rows: Vec::new(),
+        warning_count: 0,
+    };
+
+    if !build_rows.is_empty() {
+        let build_chunk_size = cmp::max(
+            1,
+            (build_rows.len() + partition_count - 1) / partition_count,
+        );
+        for start in (0..build_rows.len()).step_by(build_chunk_size) {
+            let end = cmp::min(build_rows.len(), start + build_chunk_size);
+            let batch = join_input_batch(build_join_schema("build"), &build_rows[start..end])?;
+            let output = execution
+                .drive_input_batch(0, Some(batch))
+                .map_err(|error| format!("drive_input_batch(build) failed: {error:?}"))?;
+            expect_pipe_sink_needs_more("drive_input_batch(build)", output)?;
         }
-        ensure_ok("continue_output", status)?;
-        result.warning_count += status.warning_count;
-        append_join_rows(&continued_output, &mut result.rows)?;
     }
 
-    if status.code != STATUS_CODE_NONE {
-        return Err(format!(
-            "unexpected status code after continue_output drain: {}",
-            status.code
-        ));
+    let build_end_output = execution
+        .drive_end_of_input(0)
+        .map_err(|error| format!("drive_end_of_input(build) failed: {error:?}"))?;
+    expect_finished_none("drive_end_of_input(build)", build_end_output)?;
+
+    if !probe_rows.is_empty() {
+        let probe_chunk_size = cmp::max(
+            1,
+            (probe_rows.len() + partition_count - 1) / partition_count,
+        );
+        for start in (0..probe_rows.len()).step_by(probe_chunk_size) {
+            let end = cmp::min(probe_rows.len(), start + probe_chunk_size);
+            let batch = join_input_batch(build_join_schema("probe"), &probe_rows[start..end])?;
+            let output = execution
+                .drive_input_batch(1, Some(batch))
+                .map_err(|error| format!("drive_input_batch(probe) failed: {error:?}"))?;
+            let output_batch = expect_pipe_even("drive_input_batch(probe)", output)?;
+            append_join_output_rows(&output_batch, &mut result.rows)?;
+        }
     }
 
-    Ok(())
-}
+    let probe_end_output = execution
+        .drive_end_of_input(1)
+        .map_err(|error| format!("drive_end_of_input(probe) failed: {error:?}"))?;
+    expect_finished_none("drive_end_of_input(probe)", probe_end_output)?;
 
-fn run_adapter_inner_hash_join(
-    api: &TiforthExecutionHostV2Api,
-    partitions: usize,
-    ownership_mode: u32,
-) -> Result<JoinAdapterRunResult, String> {
-    let mut executable: *mut TiforthExecutionExecutableHandleV2 = ptr::null_mut();
-    let mut instance: *mut TiforthExecutionInstanceHandleV2 = ptr::null_mut();
-
-    let execution_result = (|| -> Result<JoinAdapterRunResult, String> {
-        let request = TiforthExecutionBuildRequestV2 {
-            abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-            plan_kind: PLAN_KIND_INNER_HASH_JOIN_UTF8_KEY_INT64_PAYLOAD,
-            ambient_requirement_mask: AMBIENT_REQUIREMENT_CHARSET
-                | AMBIENT_REQUIREMENT_DEFAULT_COLLATION,
-            sql_mode: 0,
-            session_charset: SESSION_CHARSET_UTF8MB4,
-            default_collation: DEFAULT_COLLATION_UTF8MB4_BIN,
-            decimal_precision_is_set: false,
-            decimal_precision: 0,
-            decimal_scale_is_set: false,
-            decimal_scale: 0,
-            max_block_size: 1,
-        };
-
-        let mut build_status = TiforthStatusV2::new();
-        unsafe {
-            (api.build)(&request, &mut build_status, &mut executable);
-        }
-        ensure_ok("build", &build_status)?;
-        if executable.is_null() {
-            return Err("build returned null executable".to_string());
-        }
-
-        let mut open_status = TiforthStatusV2::new();
-        unsafe {
-            (api.open)(executable, &mut open_status, &mut instance);
-        }
-        ensure_ok("open", &open_status)?;
-        if instance.is_null() {
-            return Err("open returned null instance".to_string());
-        }
-
-        let mut result = JoinAdapterRunResult {
-            rows: Vec::new(),
-            warning_count: 0,
-        };
-
-        let partition_count = cmp::max(1, partitions);
-        let mut retained_batches = Vec::new();
-        let mut drive_rows = |rows: &[JoinInputRow],
-                              input_id: u32,
-                              result: &mut JoinAdapterRunResult|
-         -> Result<(), String> {
-            if rows.is_empty() {
-                return Ok(());
-            }
-            let chunk_size = cmp::max(1, (rows.len() + partition_count - 1) / partition_count);
-            for start in (0..rows.len()).step_by(chunk_size) {
-                let end = cmp::min(rows.len(), start + chunk_size);
-                let mut output_batch = TiforthBatchViewV2 {
-                    abi_version: EXECUTION_HOST_V2_ABI_VERSION,
-                    ownership_mode: 0,
-                    column_count: 0,
-                    row_count: 0,
-                    columns: ptr::null(),
-                };
-
-                if ownership_mode == BATCH_OWNERSHIP_FOREIGN_RETAINABLE {
-                    retained_batches.push(JoinBatchOwned::new(&rows[start..end]));
-                    let batch = retained_batches
-                        .last_mut()
-                        .ok_or_else(|| "missing retained join batch".to_string())?;
-                    let input_batch = batch.as_batch_view(ownership_mode);
-                    let mut drive_status = TiforthStatusV2::new();
-                    unsafe {
-                        (api.drive_input_batch)(
-                            instance,
-                            input_id,
-                            &input_batch,
-                            &mut drive_status,
-                            &mut output_batch,
-                        );
-                    }
-                    ensure_ok("drive_input_batch", &drive_status)?;
-                    result.warning_count += drive_status.warning_count;
-                    append_join_rows(&output_batch, &mut result.rows)?;
-                    drain_join_continue_output(api, instance, &mut drive_status, result)?;
-                } else {
-                    let mut batch = JoinBatchOwned::new(&rows[start..end]);
-                    let input_batch = batch.as_batch_view(ownership_mode);
-                    let mut drive_status = TiforthStatusV2::new();
-                    unsafe {
-                        (api.drive_input_batch)(
-                            instance,
-                            input_id,
-                            &input_batch,
-                            &mut drive_status,
-                            &mut output_batch,
-                        );
-                    }
-                    ensure_ok("drive_input_batch", &drive_status)?;
-                    result.warning_count += drive_status.warning_count;
-                    append_join_rows(&output_batch, &mut result.rows)?;
-                    drain_join_continue_output(api, instance, &mut drive_status, result)?;
-                }
-            }
-            Ok(())
-        };
-
-        let build_rows = join_build_input_rows();
-        let probe_rows = join_probe_input_rows();
-
-        drive_rows(&build_rows, INPUT_ID_BUILD, &mut result)?;
-        let mut build_end_status = TiforthStatusV2::new();
-        unsafe {
-            (api.drive_end_of_input)(instance, INPUT_ID_BUILD, &mut build_end_status);
-        }
-        ensure_ok("drive_end_of_input(build)", &build_end_status)?;
-        drain_join_continue_output(api, instance, &mut build_end_status, &mut result)?;
-
-        drive_rows(&probe_rows, INPUT_ID_PROBE, &mut result)?;
-        let mut probe_end_status = TiforthStatusV2::new();
-        unsafe {
-            (api.drive_end_of_input)(instance, INPUT_ID_PROBE, &mut probe_end_status);
-        }
-        ensure_ok("drive_end_of_input(probe)", &probe_end_status)?;
-        drain_join_continue_output(api, instance, &mut probe_end_status, &mut result)?;
-
-        let mut finish_status = TiforthStatusV2::new();
-        unsafe {
-            (api.finish)(instance, &mut finish_status);
-        }
-        ensure_ok("finish", &finish_status)?;
-
-        result.rows = canonicalize_join_rows(result.rows);
-        Ok(result)
-    })();
-
-    if !instance.is_null() {
-        unsafe { (api.release_instance)(instance) };
-    }
-    if !executable.is_null() {
-        unsafe { (api.release_executable)(executable) };
-    }
-
-    execution_result
+    execution.finish_success();
+    result.rows = canonicalize_join_rows(result.rows);
+    Ok(result)
 }
 
 fn donor_native_inner_hash_join_reference() -> (Vec<JoinOutputRow>, u32) {
@@ -1106,11 +560,12 @@ mod tests {
 
     fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
         let mut output = Vec::with_capacity(input.len());
-        let warning_count = 0;
+        let mut warning_count = 0;
         for row in input {
             match row {
                 None => output.push(None),
                 Some("bad") => {
+                    warning_count += 1;
                     output.push(Some("0.00".to_string()));
                 }
                 Some("5.20") => output.push(Some("5.20".to_string())),
@@ -1121,41 +576,29 @@ mod tests {
     }
 
     #[test]
-    fn host_v2_cast_serial_parallel_parity() {
-        let api = match TiforthExecutionHostV2Api::load() {
-            Ok(api) => api,
-            Err(reason) => panic!("Role: Coder-R154: failed to load host-v2 API: {}", reason),
-        };
-
+    fn rust_direct_cast_serial_parallel_parity() {
         let input = vec![Some("bad"), Some("5.20"), None];
         let (expected_rows, expected_warning_count) = donor_native_cast_reference(&input);
-        assert_eq!(expected_warning_count, 0);
+        assert_eq!(expected_warning_count, 1);
 
-        let serial = run_adapter_cast(&api, &input, 1, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
-            .expect("serial adapter run should succeed");
-        let parallel_borrow =
-            run_adapter_cast_parallel(&input, 2, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
-                .expect("parallel borrow adapter run should succeed");
-        let parallel_foreign =
-            run_adapter_cast_parallel(&input, 2, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
-                .expect("parallel foreign-retainable adapter run should succeed");
+        let serial =
+            run_adapter_cast(&input, 1).expect("serial Rust-direct CAST run should succeed");
+        let partitioned =
+            run_adapter_cast(&input, 2).expect("partitioned Rust-direct CAST run should succeed");
+        let parallel = run_adapter_cast_parallel(&input, 2)
+            .expect("parallel Rust-direct CAST run should succeed");
 
         assert_eq!(serial.warning_count, expected_warning_count);
-        assert_eq!(parallel_borrow.warning_count, expected_warning_count);
-        assert_eq!(parallel_foreign.warning_count, expected_warning_count);
+        assert_eq!(partitioned.warning_count, expected_warning_count);
+        assert_eq!(parallel.warning_count, expected_warning_count);
 
         assert_eq!(serial.output, expected_rows);
-        assert_eq!(parallel_borrow.output, expected_rows);
-        assert_eq!(parallel_foreign.output, expected_rows);
+        assert_eq!(partitioned.output, expected_rows);
+        assert_eq!(parallel.output, expected_rows);
     }
 
     #[test]
-    fn host_v2_inner_hash_join_serial_parallel_parity() {
-        let api = match TiforthExecutionHostV2Api::load() {
-            Ok(api) => api,
-            Err(reason) => panic!("Role: Coder-R154: failed to load host-v2 API: {}", reason),
-        };
-
+    fn rust_direct_inner_hash_join_serial_parallel_parity() {
         let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
         assert_eq!(
             expected_rows,
@@ -1176,38 +619,28 @@ mod tests {
         );
         assert_eq!(expected_warning_count, 0);
 
-        let serial_borrow =
-            run_adapter_inner_hash_join(&api, 1, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
-                .expect("serial borrow join run should succeed");
-        let serial_foreign =
-            run_adapter_inner_hash_join(&api, 1, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
-                .expect("serial foreign-retainable join run should succeed");
+        let serial = run_adapter_inner_hash_join(1)
+            .expect("serial Rust-direct inner hash join run should succeed");
+        let partitioned = run_adapter_inner_hash_join(2)
+            .expect("partitioned Rust-direct inner hash join run should succeed");
 
-        assert_eq!(serial_borrow.warning_count, expected_warning_count);
-        assert_eq!(serial_foreign.warning_count, expected_warning_count);
-        assert_eq!(serial_borrow.rows, expected_rows);
-        assert_eq!(serial_foreign.rows, expected_rows);
+        assert_eq!(serial.warning_count, expected_warning_count);
+        assert_eq!(partitioned.warning_count, expected_warning_count);
+        assert_eq!(serial.rows, expected_rows);
+        assert_eq!(partitioned.rows, expected_rows);
 
         let mut handles = Vec::new();
-        for worker in 0..2 {
+        for _ in 0..2 {
             handles.push(thread::spawn(
-                move || -> Result<JoinAdapterRunResult, String> {
-                    let api = TiforthExecutionHostV2Api::load()?;
-                    let ownership_mode = if worker % 2 == 0 {
-                        BATCH_OWNERSHIP_BORROW_WITHIN_CALL
-                    } else {
-                        BATCH_OWNERSHIP_FOREIGN_RETAINABLE
-                    };
-                    run_adapter_inner_hash_join(&api, 2, ownership_mode)
-                },
+                move || -> Result<JoinAdapterRunResult, String> { run_adapter_inner_hash_join(2) },
             ));
         }
 
         for handle in handles {
             let result = handle
                 .join()
-                .expect("parallel join worker should not panic")
-                .expect("parallel join worker should succeed");
+                .expect("parallel Rust-direct join worker should not panic")
+                .expect("parallel Rust-direct join worker should succeed");
             assert_eq!(result.warning_count, expected_warning_count);
             assert_eq!(result.rows, expected_rows);
         }

@@ -3,10 +3,9 @@ name = "tiforth_adapter"
 version = "0.0.1"
 edition = "2018"
 publish = false
-build = "build.rs"
-
-[features]
-default = []
-linked-host-v2 = []
 
 [dependencies]
+arrow-array = "56"
+arrow-schema = "56"
+broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs.git", rev = "9382ec9344888b93e26982cb90a1b5cd767f02c0" }
+tiforth-kernel = { git = "https://github.com/zanmato1984/tiforth.git", rev = "623fc8ce183b2db093b03eddbdd514de94eea2c6", package = "tiforth-kernel" }
