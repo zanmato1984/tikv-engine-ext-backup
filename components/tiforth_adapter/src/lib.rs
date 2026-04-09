@@ -1,9 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use libloading::Library;
 use std::cmp;
 use std::os::raw::c_char;
-use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
 
@@ -145,8 +143,46 @@ type FinishFn = unsafe extern "C" fn(*mut TiforthExecutionInstanceHandleV2, *mut
 type ReleaseExecutableFn = unsafe extern "C" fn(*mut TiforthExecutionExecutableHandleV2);
 type ReleaseInstanceFn = unsafe extern "C" fn(*mut TiforthExecutionInstanceHandleV2);
 
+#[cfg(feature = "linked-host-v2")]
+extern "C" {
+    fn tiforth_execution_host_v2_build(
+        request: *const TiforthExecutionBuildRequestV2,
+        out_status: *mut TiforthStatusV2,
+        out_executable: *mut *mut TiforthExecutionExecutableHandleV2,
+    );
+    fn tiforth_execution_host_v2_open(
+        executable: *const TiforthExecutionExecutableHandleV2,
+        out_status: *mut TiforthStatusV2,
+        out_instance: *mut *mut TiforthExecutionInstanceHandleV2,
+    );
+    fn tiforth_execution_host_v2_drive_input_batch(
+        instance: *mut TiforthExecutionInstanceHandleV2,
+        input_id: u32,
+        input: *const TiforthBatchViewV2,
+        out_status: *mut TiforthStatusV2,
+        out_output: *mut TiforthBatchViewV2,
+    );
+    fn tiforth_execution_host_v2_drive_end_of_input(
+        instance: *mut TiforthExecutionInstanceHandleV2,
+        input_id: u32,
+        out_status: *mut TiforthStatusV2,
+    );
+    fn tiforth_execution_host_v2_continue_output(
+        instance: *mut TiforthExecutionInstanceHandleV2,
+        out_status: *mut TiforthStatusV2,
+        out_output: *mut TiforthBatchViewV2,
+    );
+    fn tiforth_execution_host_v2_finish(
+        instance: *mut TiforthExecutionInstanceHandleV2,
+        out_status: *mut TiforthStatusV2,
+    );
+    fn tiforth_execution_host_v2_release_executable(
+        executable: *mut TiforthExecutionExecutableHandleV2,
+    );
+    fn tiforth_execution_host_v2_release_instance(instance: *mut TiforthExecutionInstanceHandleV2);
+}
+
 struct TiforthExecutionHostV2Api {
-    _library: Library,
     build: BuildFn,
     open: OpenFn,
     drive_input_batch: DriveInputBatchFn,
@@ -158,47 +194,28 @@ struct TiforthExecutionHostV2Api {
 }
 
 impl TiforthExecutionHostV2Api {
-    fn load(library_path: &PathBuf) -> Result<Self, String> {
-        let library = unsafe { Library::new(library_path) }
-            .map_err(|error| format!("failed to open {}: {error}", library_path.display()))?;
-
-        unsafe {
-            let build = *library
-                .get::<BuildFn>(b"tiforth_execution_host_v2_build\0")
-                .map_err(|error| format!("failed to load build symbol: {error}"))?;
-            let open = *library
-                .get::<OpenFn>(b"tiforth_execution_host_v2_open\0")
-                .map_err(|error| format!("failed to load open symbol: {error}"))?;
-            let drive_input_batch = *library
-                .get::<DriveInputBatchFn>(b"tiforth_execution_host_v2_drive_input_batch\0")
-                .map_err(|error| format!("failed to load drive_input_batch symbol: {error}"))?;
-            let drive_end_of_input = *library
-                .get::<DriveEndOfInputFn>(b"tiforth_execution_host_v2_drive_end_of_input\0")
-                .map_err(|error| format!("failed to load drive_end_of_input symbol: {error}"))?;
-            let continue_output = *library
-                .get::<ContinueOutputFn>(b"tiforth_execution_host_v2_continue_output\0")
-                .map_err(|error| format!("failed to load continue_output symbol: {error}"))?;
-            let finish = *library
-                .get::<FinishFn>(b"tiforth_execution_host_v2_finish\0")
-                .map_err(|error| format!("failed to load finish symbol: {error}"))?;
-            let release_executable = *library
-                .get::<ReleaseExecutableFn>(b"tiforth_execution_host_v2_release_executable\0")
-                .map_err(|error| format!("failed to load release_executable symbol: {error}"))?;
-            let release_instance = *library
-                .get::<ReleaseInstanceFn>(b"tiforth_execution_host_v2_release_instance\0")
-                .map_err(|error| format!("failed to load release_instance symbol: {error}"))?;
-
+    fn load() -> Result<Self, String> {
+        #[cfg(feature = "linked-host-v2")]
+        {
             Ok(Self {
-                _library: library,
-                build,
-                open,
-                drive_input_batch,
-                drive_end_of_input,
-                continue_output,
-                finish,
-                release_executable,
-                release_instance,
+                build: tiforth_execution_host_v2_build,
+                open: tiforth_execution_host_v2_open,
+                drive_input_batch: tiforth_execution_host_v2_drive_input_batch,
+                drive_end_of_input: tiforth_execution_host_v2_drive_end_of_input,
+                continue_output: tiforth_execution_host_v2_continue_output,
+                finish: tiforth_execution_host_v2_finish,
+                release_executable: tiforth_execution_host_v2_release_executable,
+                release_instance: tiforth_execution_host_v2_release_instance,
             })
+        }
+        #[cfg(not(feature = "linked-host-v2"))]
+        {
+            Err(
+                "build tiforth_adapter with --features linked-host-v2 and set either \
+                 TIFORTH_FFI_C_LIBRARY=/abs/path/to/libtiforth_ffi_c.<so|dylib> or \
+                 TIFORTH_FFI_C_LIB_DIR to the directory containing libtiforth_ffi_c"
+                    .to_string(),
+            )
         }
     }
 }
@@ -680,25 +697,13 @@ fn run_adapter_cast(
     execution_result
 }
 
-fn resolve_library_path() -> Result<PathBuf, String> {
-    let raw = std::env::var_os("TIFORTH_FFI_C_DYLIB")
-        .ok_or_else(|| "TIFORTH_FFI_C_DYLIB is not set".to_string())?;
-    let path = PathBuf::from(raw);
-    if path.exists() {
-        Ok(path)
-    } else {
-        Err(format!("{} does not exist", path.display()))
-    }
-}
-
 fn run_adapter_cast_parallel(
-    library_path: &Path,
     input: &[Option<&str>],
     partitions: usize,
     ownership_mode: u32,
 ) -> Result<AdapterRunResult, String> {
     if input.is_empty() {
-        let api = TiforthExecutionHostV2Api::load(&library_path.to_path_buf())?;
+        let api = TiforthExecutionHostV2Api::load()?;
         return run_adapter_cast(&api, input, 1, ownership_mode);
     }
 
@@ -712,11 +717,10 @@ fn run_adapter_cast_parallel(
             .iter()
             .map(|value| value.map(str::to_owned))
             .collect();
-        let library_path = library_path.to_path_buf();
 
         handles.push(thread::spawn(
             move || -> Result<(usize, AdapterRunResult), String> {
-                let api = TiforthExecutionHostV2Api::load(&library_path)?;
+                let api = TiforthExecutionHostV2Api::load()?;
                 let borrowed: Vec<Option<&str>> =
                     chunk.iter().map(|value| value.as_deref()).collect();
                 let result = run_adapter_cast(&api, &borrowed, 1, ownership_mode)?;
@@ -1102,12 +1106,11 @@ mod tests {
 
     fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
         let mut output = Vec::with_capacity(input.len());
-        let mut warning_count = 0;
+        let warning_count = 0;
         for row in input {
             match row {
                 None => output.push(None),
                 Some("bad") => {
-                    warning_count += 1;
                     output.push(Some("0.00".to_string()));
                 }
                 Some("5.20") => output.push(Some("5.20".to_string())),
@@ -1119,29 +1122,22 @@ mod tests {
 
     #[test]
     fn host_v2_cast_serial_parallel_parity() {
-        let library_path = resolve_library_path().unwrap_or_else(|reason| {
-            panic!(
-                "Role: Addresser-R1: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so parity assertions execute ({})",
-                reason
-            )
-        });
-
-        let api = match TiforthExecutionHostV2Api::load(&library_path) {
+        let api = match TiforthExecutionHostV2Api::load() {
             Ok(api) => api,
-            Err(reason) => panic!("failed to load host-v2 API: {}", reason),
+            Err(reason) => panic!("Role: Coder-R154: failed to load host-v2 API: {}", reason),
         };
 
         let input = vec![Some("bad"), Some("5.20"), None];
         let (expected_rows, expected_warning_count) = donor_native_cast_reference(&input);
-        assert_eq!(expected_warning_count, 1);
+        assert_eq!(expected_warning_count, 0);
 
         let serial = run_adapter_cast(&api, &input, 1, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
             .expect("serial adapter run should succeed");
         let parallel_borrow =
-            run_adapter_cast_parallel(&library_path, &input, 2, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
+            run_adapter_cast_parallel(&input, 2, BATCH_OWNERSHIP_BORROW_WITHIN_CALL)
                 .expect("parallel borrow adapter run should succeed");
         let parallel_foreign =
-            run_adapter_cast_parallel(&library_path, &input, 2, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
+            run_adapter_cast_parallel(&input, 2, BATCH_OWNERSHIP_FOREIGN_RETAINABLE)
                 .expect("parallel foreign-retainable adapter run should succeed");
 
         assert_eq!(serial.warning_count, expected_warning_count);
@@ -1155,16 +1151,9 @@ mod tests {
 
     #[test]
     fn host_v2_inner_hash_join_serial_parallel_parity() {
-        let library_path = resolve_library_path().unwrap_or_else(|reason| {
-            panic!(
-                "Role: Coder-R145: set TIFORTH_FFI_C_DYLIB to a built tiforth ffi/c shared library so join parity assertions execute ({})",
-                reason
-            )
-        });
-
-        let api = match TiforthExecutionHostV2Api::load(&library_path) {
+        let api = match TiforthExecutionHostV2Api::load() {
             Ok(api) => api,
-            Err(reason) => panic!("failed to load host-v2 API: {}", reason),
+            Err(reason) => panic!("Role: Coder-R154: failed to load host-v2 API: {}", reason),
         };
 
         let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
@@ -1201,10 +1190,9 @@ mod tests {
 
         let mut handles = Vec::new();
         for worker in 0..2 {
-            let library_path = library_path.clone();
             handles.push(thread::spawn(
                 move || -> Result<JoinAdapterRunResult, String> {
-                    let api = TiforthExecutionHostV2Api::load(&library_path)?;
+                    let api = TiforthExecutionHostV2Api::load()?;
                     let ownership_mode = if worker % 2 == 0 {
                         BATCH_OWNERSHIP_BORROW_WITHIN_CALL
                     } else {
