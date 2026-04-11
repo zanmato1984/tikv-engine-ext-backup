@@ -12,7 +12,7 @@ use tiforth_kernel::functions::{
     CastMetadata, CastTarget, DecimalCastPolicy, ScalarExpr, ScalarFuncMetadata,
     ScalarFunctionPlan, TipbScalarFuncSig,
 };
-use tiforth_kernel::operators::InnerHashJoinPlan;
+use tiforth_kernel::operators::{InnerHashJoinExecution, InnerHashJoinPlan};
 use tiforth_kernel::{BindEnvironment, SessionCharset, SessionCollation, SqlMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,8 +329,8 @@ fn join_bind_environment() -> BindEnvironment {
         .with_text_collation(SessionCharset::Utf8mb4, SessionCollation::Utf8mb4Bin)
 }
 
-fn build_join_plan() -> Result<InnerHashJoinPlan, String> {
-    InnerHashJoinPlan::try_new(
+fn build_join_plan(probe_output_row_limit: Option<usize>) -> Result<InnerHashJoinPlan, String> {
+    let plan = InnerHashJoinPlan::try_new(
         2,
         build_join_schema("build"),
         build_join_schema("probe"),
@@ -341,7 +341,12 @@ fn build_join_plan() -> Result<InnerHashJoinPlan, String> {
         join_output_schema(),
         join_bind_environment(),
     )
-    .map_err(|error| format!("join plan build failed: {error:?}"))
+    .map_err(|error| format!("join plan build failed: {error:?}"))?;
+
+    Ok(match probe_output_row_limit {
+        Some(row_limit) => plan.with_probe_output_row_limit(row_limit),
+        None => plan,
+    })
 }
 
 fn join_input_batch(schema: SchemaRef, rows: &[JoinInputRow]) -> Result<RecordBatch, String> {
@@ -382,23 +387,6 @@ fn expect_pipe_sink_needs_more(step: &str, output: OpOutput<RecordBatch>) -> Res
     }
 }
 
-fn expect_pipe_even(step: &str, output: OpOutput<RecordBatch>) -> Result<RecordBatch, String> {
-    match output {
-        OpOutput::PipeEven(batch) => Ok(batch),
-        OpOutput::SourcePipeHasMore(_) => Err(format!(
-            "{step} returned SourcePipeHasMore, expected PipeEven"
-        )),
-        OpOutput::PipeSinkNeedsMore => Err(format!(
-            "{step} returned PipeSinkNeedsMore, expected PipeEven"
-        )),
-        OpOutput::Finished(_) => Err(format!("{step} returned Finished, expected PipeEven")),
-        OpOutput::Blocked(_) => Err(format!("{step} returned Blocked, expected PipeEven")),
-        OpOutput::PipeYield => Err(format!("{step} returned PipeYield, expected PipeEven")),
-        OpOutput::PipeYieldBack => Err(format!("{step} returned PipeYieldBack, expected PipeEven")),
-        OpOutput::Cancelled => Err(format!("{step} returned Cancelled, expected PipeEven")),
-    }
-}
-
 fn expect_finished_none(step: &str, output: OpOutput<RecordBatch>) -> Result<(), String> {
     match output {
         OpOutput::Finished(None) => Ok(()),
@@ -408,10 +396,10 @@ fn expect_finished_none(step: &str, output: OpOutput<RecordBatch>) -> Result<(),
         OpOutput::SourcePipeHasMore(_) => Err(format!(
             "{step} returned SourcePipeHasMore, expected Finished(None)"
         )),
-        OpOutput::PipeEven(_) => Err(format!("{step} returned PipeEven, expected Finished(None)")),
         OpOutput::PipeSinkNeedsMore => Err(format!(
             "{step} returned PipeSinkNeedsMore, expected Finished(None)"
         )),
+        OpOutput::PipeEven(_) => Err(format!("{step} returned PipeEven, expected Finished(None)")),
         OpOutput::Blocked(_) => Err(format!("{step} returned Blocked, expected Finished(None)")),
         OpOutput::PipeYield => Err(format!(
             "{step} returned PipeYield, expected Finished(None)"
@@ -423,6 +411,53 @@ fn expect_finished_none(step: &str, output: OpOutput<RecordBatch>) -> Result<(),
             "{step} returned Cancelled, expected Finished(None)"
         )),
     }
+}
+
+fn append_probe_output_rows(
+    step: &str,
+    output: OpOutput<RecordBatch>,
+    rows: &mut Vec<JoinOutputRow>,
+) -> Result<bool, String> {
+    match output {
+        OpOutput::PipeSinkNeedsMore | OpOutput::Finished(None) => Ok(false),
+        OpOutput::PipeEven(batch) | OpOutput::Finished(Some(batch)) => {
+            append_join_output_rows(&batch, rows)?;
+            Ok(false)
+        }
+        OpOutput::SourcePipeHasMore(batch) => {
+            append_join_output_rows(&batch, rows)?;
+            Ok(true)
+        }
+        OpOutput::Blocked(_) => Err(format!(
+            "{step} returned Blocked, expected probe output or terminal status"
+        )),
+        OpOutput::PipeYield => Err(format!(
+            "{step} returned PipeYield, expected probe output or terminal status"
+        )),
+        OpOutput::PipeYieldBack => Err(format!(
+            "{step} returned PipeYieldBack, expected probe output or terminal status"
+        )),
+        OpOutput::Cancelled => Err(format!(
+            "{step} returned Cancelled, expected probe output or terminal status"
+        )),
+    }
+}
+
+fn drain_probe_output_continuation(
+    execution: &InnerHashJoinExecution,
+    step: &str,
+    output: OpOutput<RecordBatch>,
+    rows: &mut Vec<JoinOutputRow>,
+) -> Result<(), String> {
+    let mut needs_continue_output = append_probe_output_rows(step, output, rows)?;
+    while needs_continue_output {
+        let continued_output = execution
+            .continue_output()
+            .map_err(|error| format!("continue_output(probe) failed: {error:?}"))?;
+        needs_continue_output =
+            append_probe_output_rows("continue_output(probe)", continued_output, rows)?;
+    }
+    Ok(())
 }
 
 fn append_join_output_rows(
@@ -468,7 +503,14 @@ fn append_join_output_rows(
 }
 
 fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunResult, String> {
-    let plan = build_join_plan()?;
+    run_adapter_inner_hash_join_with_probe_output_row_limit(partitions, None)
+}
+
+fn run_adapter_inner_hash_join_with_probe_output_row_limit(
+    partitions: usize,
+    probe_output_row_limit: Option<usize>,
+) -> Result<JoinAdapterRunResult, String> {
+    let plan = build_join_plan(probe_output_row_limit)?;
     let execution = plan.execution();
 
     let build_rows = join_build_input_rows();
@@ -511,15 +553,24 @@ fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunResult
             let output = execution
                 .drive_input_batch(1, Some(batch))
                 .map_err(|error| format!("drive_input_batch(probe) failed: {error:?}"))?;
-            let output_batch = expect_pipe_even("drive_input_batch(probe)", output)?;
-            append_join_output_rows(&output_batch, &mut result.rows)?;
+            drain_probe_output_continuation(
+                &execution,
+                "drive_input_batch(probe)",
+                output,
+                &mut result.rows,
+            )?;
         }
     }
 
     let probe_end_output = execution
         .drive_end_of_input(1)
         .map_err(|error| format!("drive_end_of_input(probe) failed: {error:?}"))?;
-    expect_finished_none("drive_end_of_input(probe)", probe_end_output)?;
+    drain_probe_output_continuation(
+        &execution,
+        "drive_end_of_input(probe)",
+        probe_end_output,
+        &mut result.rows,
+    )?;
 
     execution.finish_success();
     result.rows = canonicalize_join_rows(result.rows);
@@ -643,5 +694,15 @@ mod tests {
             assert_eq!(result.warning_count, expected_warning_count);
             assert_eq!(result.rows, expected_rows);
         }
+    }
+
+    #[test]
+    fn rust_direct_inner_hash_join_split_probe_output_parity() {
+        let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
+        let split_output = run_adapter_inner_hash_join_with_probe_output_row_limit(1, Some(1))
+            .expect("split-output Rust-direct inner hash join run should succeed");
+
+        assert_eq!(split_output.warning_count, expected_warning_count);
+        assert_eq!(split_output.rows, expected_rows);
     }
 }
