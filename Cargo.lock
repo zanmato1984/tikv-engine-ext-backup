@@ -5101,7 +5101,7 @@ dependencies = [
 [[package]]
 name = "tiforth-kernel"
 version = "0.1.0"
-source = "git+https://github.com/zanmato1984/tiforth.git?rev=623fc8ce183b2db093b03eddbdd514de94eea2c6#623fc8ce183b2db093b03eddbdd514de94eea2c6"
+source = "git+https://github.com/zanmato1984/tiforth.git?rev=9c3678ad3a1cae028a86d8a1878ead16c16fca81#9c3678ad3a1cae028a86d8a1878ead16c16fca81"
 dependencies = [
  "arrow-array 56.2.0",
  "arrow-schema 56.2.0",
