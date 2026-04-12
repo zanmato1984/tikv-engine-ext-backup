@@ -21,6 +21,8 @@ This adapter keeps the Gate D proving path on Rust-native TiForth dependencies.
 Run the proving-path parity tests in serial and parallel mode with:
 
 ```bash
-RUSTUP_TOOLCHAIN=stable cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry
 RUSTUP_TOOLCHAIN=stable cargo test -p tiforth_adapter
+PROTOC=/usr/bin/protoc RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN=stable cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry
 ```
+
+The GitHub check `.github/workflows/tiforth-donor-proving-entry.yml` runs the same proving commands for pull requests targeting `tiforth`.

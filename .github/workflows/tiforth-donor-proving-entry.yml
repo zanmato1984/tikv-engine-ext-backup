@@ -1,0 +1,42 @@
+name: Tiforth Donor Proving Entry
+
+on:
+  pull_request:
+    branches:
+      - tiforth
+    paths:
+      - components/tiforth_adapter/**
+      - components/tidb_query_executors/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/tiforth-donor-proving-entry.yml
+
+jobs:
+  proving-entry:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run TiForth donor proving entry tests
+        env:
+          PROTOC: /usr/bin/protoc
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo test -p tiforth_adapter
+          cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry
