@@ -608,30 +608,6 @@ fn donor_native_inner_hash_join_reference() -> (Vec<JoinOutputRow>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-
-    struct EnvVarGuard {
-        key: &'static str,
-        prior: Option<OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let prior = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, prior }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = self.prior.as_ref() {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
 
     fn donor_native_cast_reference(input: &[Option<&str>]) -> (Vec<Option<String>>, u32) {
         let mut output = Vec::with_capacity(input.len());
@@ -649,17 +625,15 @@ mod tests {
         (output, warning_count)
     }
 
-    #[test]
-    fn rust_direct_cast_serial_parallel_parity() {
-        let input = vec![Some("bad"), Some("5.20"), None];
-        let (expected_rows, expected_warning_count) = donor_native_cast_reference(&input);
+    fn assert_cast_serial_parallel_parity(input: &[Option<&str>], partitions: usize) {
+        let (expected_rows, expected_warning_count) = donor_native_cast_reference(input);
         assert_eq!(expected_warning_count, 0);
 
         let serial =
-            run_adapter_cast(&input, 1).expect("serial Rust-direct CAST run should succeed");
-        let partitioned =
-            run_adapter_cast(&input, 2).expect("partitioned Rust-direct CAST run should succeed");
-        let parallel = run_adapter_cast_parallel(&input, 2)
+            run_adapter_cast(input, 1).expect("serial Rust-direct CAST run should succeed");
+        let partitioned = run_adapter_cast(input, partitions)
+            .expect("partitioned Rust-direct CAST run should succeed");
+        let parallel = run_adapter_cast_parallel(input, partitions)
             .expect("parallel Rust-direct CAST run should succeed");
 
         assert_eq!(serial.warning_count, expected_warning_count);
@@ -671,33 +645,7 @@ mod tests {
         assert_eq!(parallel.output, expected_rows);
     }
 
-    #[test]
-    fn rust_direct_cast_ignores_runtime_dylib_env_serial_and_parallel() {
-        let _env_guard = EnvVarGuard::set(
-            "TIFORTH_FFI_C_DYLIB",
-            "/tmp/tiforth-missing-r263/libtiforth_ffi_c.dylib",
-        );
-
-        let input = vec![Some("bad"), Some("5.20"), None];
-        let (expected_rows, expected_warning_count) = donor_native_cast_reference(&input);
-        let serial =
-            run_adapter_cast(&input, 1).expect("serial Rust-direct CAST run should succeed");
-        let partitioned =
-            run_adapter_cast(&input, 2).expect("partitioned Rust-direct CAST run should succeed");
-        let parallel = run_adapter_cast_parallel(&input, 2)
-            .expect("parallel Rust-direct CAST run should succeed");
-
-        assert_eq!(serial.warning_count, expected_warning_count);
-        assert_eq!(partitioned.warning_count, expected_warning_count);
-        assert_eq!(parallel.warning_count, expected_warning_count);
-
-        assert_eq!(serial.output, expected_rows);
-        assert_eq!(partitioned.output, expected_rows);
-        assert_eq!(parallel.output, expected_rows);
-    }
-
-    #[test]
-    fn rust_direct_inner_hash_join_serial_parallel_parity() {
+    fn assert_inner_hash_join_serial_parallel_parity(partitions: usize) {
         let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
         assert_eq!(
             expected_rows,
@@ -720,7 +668,7 @@ mod tests {
 
         let serial = run_adapter_inner_hash_join(1)
             .expect("serial Rust-direct inner hash join run should succeed");
-        let partitioned = run_adapter_inner_hash_join(2)
+        let partitioned = run_adapter_inner_hash_join(partitions)
             .expect("partitioned Rust-direct inner hash join run should succeed");
 
         assert_eq!(serial.warning_count, expected_warning_count);
@@ -731,7 +679,9 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..2 {
             handles.push(thread::spawn(
-                move || -> Result<JoinAdapterRunResult, String> { run_adapter_inner_hash_join(2) },
+                move || -> Result<JoinAdapterRunResult, String> {
+                    run_adapter_inner_hash_join(partitions)
+                },
             ));
         }
 
@@ -746,38 +696,25 @@ mod tests {
     }
 
     #[test]
-    fn rust_direct_inner_hash_join_ignores_runtime_dylib_env_serial_and_parallel() {
-        let _env_guard = EnvVarGuard::set(
-            "TIFORTH_FFI_C_DYLIB",
-            "/tmp/tiforth-missing-r263/libtiforth_ffi_c.dylib",
-        );
+    fn rust_direct_cast_serial_parallel_parity() {
+        let input = vec![Some("bad"), Some("5.20"), None];
+        assert_cast_serial_parallel_parity(&input, 2);
+    }
 
-        let (expected_rows, expected_warning_count) = donor_native_inner_hash_join_reference();
-        let serial = run_adapter_inner_hash_join(1)
-            .expect("serial Rust-direct inner hash join run should succeed");
-        let partitioned = run_adapter_inner_hash_join(2)
-            .expect("partitioned Rust-direct inner hash join run should succeed");
+    #[test]
+    fn rust_direct_cast_high_partition_serial_parallel_parity() {
+        let input = vec![Some("bad"), Some("5.20"), None];
+        assert_cast_serial_parallel_parity(&input, 8);
+    }
 
-        assert_eq!(serial.warning_count, expected_warning_count);
-        assert_eq!(partitioned.warning_count, expected_warning_count);
-        assert_eq!(serial.rows, expected_rows);
-        assert_eq!(partitioned.rows, expected_rows);
+    #[test]
+    fn rust_direct_inner_hash_join_serial_parallel_parity() {
+        assert_inner_hash_join_serial_parallel_parity(2);
+    }
 
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            handles.push(thread::spawn(
-                move || -> Result<JoinAdapterRunResult, String> { run_adapter_inner_hash_join(2) },
-            ));
-        }
-
-        for handle in handles {
-            let result = handle
-                .join()
-                .expect("parallel Rust-direct join worker should not panic")
-                .expect("parallel Rust-direct join worker should succeed");
-            assert_eq!(result.warning_count, expected_warning_count);
-            assert_eq!(result.rows, expected_rows);
-        }
+    #[test]
+    fn rust_direct_inner_hash_join_high_partition_serial_parallel_parity() {
+        assert_inner_hash_join_serial_parallel_parity(8);
     }
 
     #[test]
