@@ -1,4 +1,5 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+#![cfg(feature = "tiforth-proving-entry")]
 
 use tidb_query_executors::tiforth_proving_entry::{
     JoinOutputRow, run_tiforth_cast_proving_entry, run_tiforth_inner_hash_join_proving_entry,
@@ -76,4 +77,35 @@ fn tiforth_adapter_inner_hash_join_donor_native_entry_serial_parallel_parity() {
         assert_eq!(joined.warning_count, 0);
         assert_eq!(joined.rows, expected_rows);
     }
+}
+
+#[test]
+fn tiforth_adapter_inner_hash_join_donor_native_entry_rejects_zero_worker_count() {
+    let err = run_tiforth_inner_hash_join_proving_entry_parallel_workers(8, 0)
+        .expect_err("worker_count=0 must fail closed on donor-native proving entry");
+    assert!(
+        err.contains("worker_count must be >= 1"),
+        "unexpected error for worker_count=0: {err}"
+    );
+}
+
+#[test]
+fn tiforth_adapter_cast_donor_native_entry_rejects_zero_partitions() {
+    let input = cast_fixture_input();
+    let err = run_tiforth_cast_proving_entry(&input, 0, false)
+        .expect_err("partitions=0 must fail closed on donor-native proving entry");
+    assert!(
+        err.contains("partitions must be >= 1"),
+        "unexpected error for partitions=0: {err}"
+    );
+}
+
+#[test]
+fn tiforth_adapter_inner_hash_join_donor_native_entry_rejects_zero_partitions() {
+    let err = run_tiforth_inner_hash_join_proving_entry(0, None)
+        .expect_err("partitions=0 must fail closed on donor-native proving entry");
+    assert!(
+        err.contains("partitions must be >= 1"),
+        "unexpected error for partitions=0: {err}"
+    );
 }

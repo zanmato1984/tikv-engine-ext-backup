@@ -72,4 +72,4 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
         run: |
           cargo test -p tiforth_adapter
-          cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry
+          cargo test -p tidb_query_executors --features tidb_query_executors/tiforth-proving-entry --test tiforth_adapter_proving_entry
