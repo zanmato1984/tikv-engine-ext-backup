@@ -29,10 +29,11 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Skip proving entry without private token
+      - name: Require private token for proving entry
         if: ${{ steps.token-check.outputs.available != 'true' }}
         run: |
-          echo "Skipping proving entry: TIFORTH_READ_TOKEN is not configured."
+          echo "::error::TIFORTH_READ_TOKEN is required for proving-entry; refusing to pass on skipped execution."
+          exit 1
 
       - name: Checkout
         if: ${{ steps.token-check.outputs.available == 'true' }}
