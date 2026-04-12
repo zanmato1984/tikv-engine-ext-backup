@@ -16,9 +16,9 @@ use tiforth_kernel::operators::{InnerHashJoinExecution, InnerHashJoinPlan};
 use tiforth_kernel::{BindEnvironment, SessionCharset, SessionCollation, SqlMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AdapterRunResult {
-    output: Vec<Option<String>>,
-    warning_count: u32,
+pub struct AdapterRunResult {
+    pub output: Vec<Option<String>>,
+    pub warning_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,15 +28,15 @@ struct JoinInputRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct JoinOutputRow {
-    build_payload: Option<i64>,
-    probe_payload: Option<i64>,
+pub struct JoinOutputRow {
+    pub build_payload: Option<i64>,
+    pub probe_payload: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct JoinAdapterRunResult {
-    rows: Vec<JoinOutputRow>,
-    warning_count: u32,
+pub struct JoinAdapterRunResult {
+    pub rows: Vec<JoinOutputRow>,
+    pub warning_count: u32,
 }
 
 fn cast_input_schema() -> SchemaRef {
@@ -161,7 +161,10 @@ fn run_adapter_cast_chunk(
     })
 }
 
-fn run_adapter_cast(input: &[Option<&str>], partitions: usize) -> Result<AdapterRunResult, String> {
+pub fn run_adapter_cast(
+    input: &[Option<&str>],
+    partitions: usize,
+) -> Result<AdapterRunResult, String> {
     let owned_input: Vec<Option<String>> =
         input.iter().map(|value| value.map(str::to_owned)).collect();
 
@@ -192,7 +195,7 @@ fn run_adapter_cast(input: &[Option<&str>], partitions: usize) -> Result<Adapter
     Ok(merged)
 }
 
-fn run_adapter_cast_parallel(
+pub fn run_adapter_cast_parallel(
     input: &[Option<&str>],
     partitions: usize,
 ) -> Result<AdapterRunResult, String> {
@@ -502,11 +505,11 @@ fn append_join_output_rows(
     Ok(())
 }
 
-fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunResult, String> {
+pub fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunResult, String> {
     run_adapter_inner_hash_join_with_probe_output_row_limit(partitions, None)
 }
 
-fn run_adapter_inner_hash_join_with_probe_output_row_limit(
+pub fn run_adapter_inner_hash_join_with_probe_output_row_limit(
     partitions: usize,
     probe_output_row_limit: Option<usize>,
 ) -> Result<JoinAdapterRunResult, String> {

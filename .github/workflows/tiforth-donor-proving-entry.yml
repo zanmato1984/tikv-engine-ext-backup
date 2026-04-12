@@ -1,0 +1,75 @@
+name: Tiforth Donor Proving Entry
+
+on:
+  pull_request:
+    branches:
+      - tiforth
+    paths:
+      - components/tiforth_adapter/**
+      - components/tidb_query_executors/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/tiforth-donor-proving-entry.yml
+
+jobs:
+  proving-entry:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check private dependency token
+        id: token-check
+        shell: bash
+        env:
+          TIFORTH_READ_TOKEN: ${{ secrets.TIFORTH_READ_TOKEN }}
+        run: |
+          if [[ -n "$TIFORTH_READ_TOKEN" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require private token for proving entry
+        if: ${{ steps.token-check.outputs.available != 'true' }}
+        run: |
+          echo "::error::TIFORTH_READ_TOKEN is required for proving-entry; refusing to pass on skipped execution."
+          exit 1
+
+      - name: Checkout
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install protobuf compiler
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Configure private dependency access
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        env:
+          TIFORTH_READ_TOKEN: ${{ secrets.TIFORTH_READ_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${TIFORTH_READ_TOKEN}@github.com/".insteadOf "https://github.com/"
+
+      - name: Set up Rust 1.86.0
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.86.0
+
+      - name: Cache Rust artifacts
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run TiForth donor proving entry tests
+        if: ${{ steps.token-check.outputs.available == 'true' }}
+        env:
+          PROTOC: /usr/bin/protoc
+          RUSTUP_TOOLCHAIN: 1.86.0
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo test -p tiforth_adapter
+          cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry

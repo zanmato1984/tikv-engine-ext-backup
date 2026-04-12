@@ -12,11 +12,9 @@ This adapter keeps the Gate D proving path on Rust-native TiForth dependencies.
 
 | Test entry | Donor adapter path | Host-v2 contract path | TiForth execution call |
 | --- | --- | --- | --- |
-| `rust_direct_cast_serial_parallel_parity` | `run_adapter_cast` / `run_adapter_cast_parallel` | not used on proving path | `ScalarFunctionPlan::execute` |
-| `rust_direct_cast_high_partition_serial_parallel_parity` | `run_adapter_cast` / `run_adapter_cast_parallel` | not used on proving path | `ScalarFunctionPlan::execute` |
-| `rust_direct_inner_hash_join_serial_parallel_parity` | `run_adapter_inner_hash_join` | not used on proving path | `InnerHashJoinPlan::execution` + `drive_input_batch` / `drive_end_of_input` |
-| `rust_direct_inner_hash_join_high_partition_serial_parallel_parity` | `run_adapter_inner_hash_join` | not used on proving path | `InnerHashJoinPlan::execution` + `drive_input_batch` / `drive_end_of_input` |
-| `rust_direct_inner_hash_join_split_probe_output_parity` | `run_adapter_inner_hash_join_with_probe_output_row_limit` | not used on proving path | `InnerHashJoinPlan::with_probe_output_row_limit` + `continue_output` |
+| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_cast_donor_native_entry_serial_parallel_parity` | `run_adapter_cast` / `run_adapter_cast_parallel` | not used on proving path | `ScalarFunctionPlan::execute` |
+| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_inner_hash_join_donor_native_entry_serial_parallel_parity` | `run_adapter_inner_hash_join` / `run_adapter_inner_hash_join_with_probe_output_row_limit` | not used on proving path | `InnerHashJoinPlan::execution` + `drive_input_batch` / `drive_end_of_input` + `continue_output` |
+| `components/tiforth_adapter/src/lib.rs::tests::*` (adapter-local regression suite) | same adapter APIs as above | not used on proving path | same Rust-direct plan execution calls as above |
 
 ## Donor-native validation
 
@@ -24,4 +22,7 @@ Run the proving-path parity tests in serial and parallel mode with:
 
 ```bash
 RUSTUP_TOOLCHAIN=stable cargo test -p tiforth_adapter
+PROTOC=/usr/bin/protoc RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN=stable cargo test -p tidb_query_executors --test tiforth_adapter_proving_entry
 ```
+
+The GitHub check `.github/workflows/tiforth-donor-proving-entry.yml` runs the same proving commands for pull requests targeting `tiforth`.
