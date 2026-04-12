@@ -10,7 +10,6 @@
 #![allow(incomplete_features)]
 #![feature(proc_macro_hygiene)]
 #![feature(specialization)]
-#![feature(const_fn)]
 #![feature(test)]
 #![feature(int_error_matching)]
 #![feature(const_fn_fn_ptr_basics)]
