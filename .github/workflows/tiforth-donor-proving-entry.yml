@@ -36,6 +36,7 @@ jobs:
       - name: Run TiForth donor proving entry tests
         env:
           PROTOC: /usr/bin/protoc
+          RUSTUP_TOOLCHAIN: stable
           RUSTC_BOOTSTRAP: "1"
         run: |
           cargo test -p tiforth_adapter
