@@ -10,11 +10,11 @@ This adapter keeps the Gate D proving path on Rust-native TiForth dependencies.
 
 ## Proving-path mapping
 
-| Test entry | Donor adapter path | Host-v2 contract path | TiForth execution call |
-| --- | --- | --- | --- |
-| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_cast_donor_native_entry_serial_parallel_parity` | `run_adapter_cast` / `run_adapter_cast_parallel` | not used on proving path | `ScalarFunctionPlan::execute` |
-| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_inner_hash_join_donor_native_entry_serial_parallel_parity` | `run_adapter_inner_hash_join` / `run_adapter_inner_hash_join_with_probe_output_row_limit` | not used on proving path | `InnerHashJoinPlan::execution` + `drive_input_batch` / `drive_end_of_input` + `continue_output` |
-| `components/tiforth_adapter/src/lib.rs::tests::*` (adapter-local regression suite) | same adapter APIs as above | not used on proving path | same Rust-direct plan execution calls as above |
+| Test entry | Donor executor entry | Donor adapter path | Host-v2 contract path | TiForth execution call |
+| --- | --- | --- | --- | --- |
+| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_cast_donor_native_entry_serial_parallel_parity` | `tidb_query_executors::tiforth_proving_entry::run_tiforth_cast_proving_entry` | `run_adapter_cast` / `run_adapter_cast_parallel` | not used on proving path | `ScalarFunctionPlan::execute` |
+| `components/tidb_query_executors/tests/tiforth_adapter_proving_entry.rs::tiforth_adapter_inner_hash_join_donor_native_entry_serial_parallel_parity` | `tidb_query_executors::tiforth_proving_entry::run_tiforth_inner_hash_join_proving_entry` / `run_tiforth_inner_hash_join_proving_entry_parallel_workers` | `run_adapter_inner_hash_join` / `run_adapter_inner_hash_join_with_probe_output_row_limit` | not used on proving path | `InnerHashJoinPlan::execution` + `drive_input_batch` / `drive_end_of_input` + `continue_output` |
+| `components/tiforth_adapter/src/lib.rs::tests::*` (adapter-local regression suite) | not used | same adapter APIs as above | not used on proving path | same Rust-direct plan execution calls as above |
 
 ## Donor-native validation
 
