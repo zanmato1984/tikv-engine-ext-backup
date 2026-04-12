@@ -54,11 +54,11 @@ jobs:
         run: |
           git config --global url."https://x-access-token:${TIFORTH_READ_TOKEN}@github.com/".insteadOf "https://github.com/"
 
-      - name: Set up Rust nightly-2021-04-15
+      - name: Set up Rust 1.86.0
         if: ${{ steps.token-check.outputs.available == 'true' }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly-2021-04-15
+          toolchain: 1.86.0
 
       - name: Cache Rust artifacts
         if: ${{ steps.token-check.outputs.available == 'true' }}
@@ -68,7 +68,7 @@ jobs:
         if: ${{ steps.token-check.outputs.available == 'true' }}
         env:
           PROTOC: /usr/bin/protoc
-          RUSTUP_TOOLCHAIN: nightly-2021-04-15
+          RUSTUP_TOOLCHAIN: 1.86.0
           RUSTC_BOOTSTRAP: "1"
         run: |
           cargo test -p tiforth_adapter
