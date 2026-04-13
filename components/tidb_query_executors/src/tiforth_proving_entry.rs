@@ -1,10 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tidb_query_datatype::expr::{EvalConfig, EvalContext};
+use tidb_query_datatype::expr::EvalConfig;
 use tikv_util::deadline::Deadline;
 use tipb::{DagRequest, ExecType, Executor};
 
@@ -14,8 +13,8 @@ pub use tiforth_adapter::{
     JoinOutputRow,
 };
 use tiforth_adapter::{
-    HostRuntimeCastRequest, HostRuntimeJoinRequest, run_host_runtime_cast,
-    run_host_runtime_inner_hash_join,
+    HostRuntimeCastRequest, HostRuntimeJoinRequest, HostRuntimeRequestContext,
+    run_host_runtime_cast, run_host_runtime_inner_hash_join,
 };
 
 #[derive(Clone, Debug)]
@@ -94,7 +93,8 @@ enum ProvingEntryKind {
 #[derive(Clone)]
 struct DonorExecutorRuntimeContext {
     deadline: Deadline,
-    eval_config: Arc<EvalConfig>,
+    host_deadline: Instant,
+    max_warning_count: usize,
     entry_kind: ProvingEntryKind,
 }
 
@@ -152,7 +152,8 @@ fn build_donor_executor_runtime_context(
 
     Ok(DonorExecutorRuntimeContext {
         deadline: Deadline::from_now(Duration::from_secs(10)),
-        eval_config: Arc::new(eval_config),
+        host_deadline: Instant::now() + Duration::from_secs(10),
+        max_warning_count: eval_config.max_warning_cnt,
         entry_kind,
     })
 }
@@ -171,27 +172,26 @@ fn ensure_runtime_entry_kind(
     Ok(())
 }
 
-fn enforce_runtime_context(
+fn ensure_runtime_deadline_not_elapsed(
     runtime_context: &DonorExecutorRuntimeContext,
-    warning_count: u32,
 ) -> Result<(), String> {
     runtime_context
         .deadline
         .check()
-        .map_err(|_| "donor executor runtime request deadline exceeded".to_string())?;
+        .map_err(|_| "donor executor runtime request deadline exceeded".to_string())
+}
 
-    let eval_context = EvalContext::new(runtime_context.eval_config.clone());
-    if warning_count as usize > eval_context.cfg.max_warning_cnt {
-        return Err(format!(
-            "warning count {} exceeds donor runtime max_warning_count {}",
-            warning_count, eval_context.cfg.max_warning_cnt
-        ));
+fn map_runtime_context_to_host_runtime_request_context(
+    runtime_context: &DonorExecutorRuntimeContext,
+) -> HostRuntimeRequestContext {
+    HostRuntimeRequestContext {
+        deadline: runtime_context.host_deadline,
+        max_warning_count: runtime_context.max_warning_count,
     }
-
-    Ok(())
 }
 
 fn map_cast_runtime_request_to_host_runtime_request(
+    runtime_context: &DonorExecutorRuntimeContext,
     input: &[Option<String>],
     partitions: usize,
     parallel: bool,
@@ -200,16 +200,19 @@ fn map_cast_runtime_request_to_host_runtime_request(
         input: input.to_vec(),
         partitions,
         parallel,
+        runtime_context: map_runtime_context_to_host_runtime_request_context(runtime_context),
     }
 }
 
 fn map_inner_hash_join_runtime_request_to_host_runtime_request(
+    runtime_context: &DonorExecutorRuntimeContext,
     partitions: usize,
     probe_output_row_limit: Option<usize>,
 ) -> HostRuntimeJoinRequest {
     HostRuntimeJoinRequest {
         partitions,
         probe_output_row_limit,
+        runtime_context: map_runtime_context_to_host_runtime_request_context(runtime_context),
     }
 }
 
@@ -250,17 +253,18 @@ pub fn run_tiforth_donor_executor_runtime_request(
 ) -> Result<DonorExecutorProvingResult, String> {
     ensure_positive_partitions(request.partitions)?;
     let runtime_context = build_donor_executor_runtime_context(&request.dag_request)?;
+    ensure_runtime_deadline_not_elapsed(&runtime_context)?;
 
     match &request.entry {
         DonorExecutorProvingEntry::Cast { input, parallel } => {
             ensure_runtime_entry_kind(&runtime_context, ProvingEntryKind::Cast)?;
             let host_request = map_cast_runtime_request_to_host_runtime_request(
+                &runtime_context,
                 input,
                 request.partitions,
                 *parallel,
             );
             let host_result = run_host_runtime_cast(&host_request)?;
-            enforce_runtime_context(&runtime_context, host_result.warning_count)?;
             Ok(DonorExecutorProvingResult::Cast {
                 run_result: AdapterRunResult {
                     output: host_result.output,
@@ -274,11 +278,11 @@ pub fn run_tiforth_donor_executor_runtime_request(
         } => {
             ensure_runtime_entry_kind(&runtime_context, ProvingEntryKind::InnerHashJoin)?;
             let host_request = map_inner_hash_join_runtime_request_to_host_runtime_request(
+                &runtime_context,
                 request.partitions,
                 *probe_output_row_limit,
             );
             let host_result = run_host_runtime_inner_hash_join(&host_request)?;
-            enforce_runtime_context(&runtime_context, host_result.warning_count)?;
             Ok(DonorExecutorProvingResult::InnerHashJoin {
                 run_result: JoinAdapterRunResult {
                     rows: host_result.rows,
@@ -346,4 +350,62 @@ pub fn run_tiforth_inner_hash_join_proving_entry_parallel_workers(
     worker_count: usize,
 ) -> Result<Vec<JoinAdapterRunResult>, String> {
     run_tiforth_inner_hash_join_donor_executor_runtime_parallel_workers(partitions, worker_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_runtime_mapping_carries_runtime_context_into_host_request() {
+        let request = build_cast_donor_executor_runtime_request(&[Some("5.20")], 1, false).unwrap();
+        let runtime_context = build_donor_executor_runtime_context(&request.dag_request).unwrap();
+
+        let (input, parallel) = match &request.entry {
+            DonorExecutorProvingEntry::Cast { input, parallel } => (input, *parallel),
+            DonorExecutorProvingEntry::InnerHashJoin { .. } => unreachable!(),
+        };
+        let host_request = map_cast_runtime_request_to_host_runtime_request(
+            &runtime_context,
+            input,
+            request.partitions,
+            parallel,
+        );
+
+        assert_eq!(
+            host_request.runtime_context.max_warning_count,
+            runtime_context.max_warning_count
+        );
+        assert!(
+            host_request.runtime_context.deadline > Instant::now(),
+            "host runtime deadline should be mapped from runtime context"
+        );
+    }
+
+    #[test]
+    fn join_runtime_mapping_carries_runtime_context_into_host_request() {
+        let request = build_inner_hash_join_donor_executor_runtime_request(1, Some(2)).unwrap();
+        let runtime_context = build_donor_executor_runtime_context(&request.dag_request).unwrap();
+
+        let probe_output_row_limit = match &request.entry {
+            DonorExecutorProvingEntry::InnerHashJoin {
+                probe_output_row_limit,
+            } => *probe_output_row_limit,
+            DonorExecutorProvingEntry::Cast { .. } => unreachable!(),
+        };
+        let host_request = map_inner_hash_join_runtime_request_to_host_runtime_request(
+            &runtime_context,
+            request.partitions,
+            probe_output_row_limit,
+        );
+
+        assert_eq!(
+            host_request.runtime_context.max_warning_count,
+            runtime_context.max_warning_count
+        );
+        assert!(
+            host_request.runtime_context.deadline > Instant::now(),
+            "host runtime deadline should be mapped from runtime context"
+        );
+    }
 }

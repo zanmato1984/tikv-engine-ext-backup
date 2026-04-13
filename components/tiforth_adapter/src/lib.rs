@@ -4,6 +4,7 @@
 use std::cmp;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use arrow_array::{Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -39,11 +40,18 @@ pub struct JoinAdapterRunResult {
     pub warning_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
+pub struct HostRuntimeRequestContext {
+    pub deadline: Instant,
+    pub max_warning_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct HostRuntimeCastRequest {
     pub input: Vec<Option<String>>,
     pub partitions: usize,
     pub parallel: bool,
+    pub runtime_context: HostRuntimeRequestContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +81,11 @@ pub struct HostRuntimeCastRunResult {
     pub trace: Vec<HostRuntimeCastTraceEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HostRuntimeJoinRequest {
     pub partitions: usize,
     pub probe_output_row_limit: Option<usize>,
+    pub runtime_context: HostRuntimeRequestContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,15 +250,46 @@ fn run_adapter_cast_chunk(
     })
 }
 
-pub fn run_adapter_cast(
-    input: &[Option<&str>],
+fn enforce_runtime_context_before_execution(
+    runtime_context: HostRuntimeRequestContext,
+    caller: &str,
+) -> Result<(), String> {
+    if Instant::now() >= runtime_context.deadline {
+        return Err(format!("{caller} deadline exceeded before host execution"));
+    }
+    Ok(())
+}
+
+fn enforce_runtime_context_after_execution(
+    runtime_context: HostRuntimeRequestContext,
+    warning_count: u32,
+    caller: &str,
+) -> Result<(), String> {
+    if warning_count as usize > runtime_context.max_warning_count {
+        return Err(format!(
+            "{caller} warning count {warning_count} exceeds host max_warning_count {}",
+            runtime_context.max_warning_count
+        ));
+    }
+    if Instant::now() >= runtime_context.deadline {
+        return Err(format!("{caller} deadline exceeded after host execution"));
+    }
+    Ok(())
+}
+
+fn default_adapter_runtime_context() -> HostRuntimeRequestContext {
+    HostRuntimeRequestContext {
+        deadline: Instant::now() + Duration::from_secs(60),
+        max_warning_count: usize::MAX,
+    }
+}
+
+fn run_cast_on_owned_input_serial(
+    owned_input: &[Option<String>],
     partitions: usize,
 ) -> Result<AdapterRunResult, String> {
-    let owned_input: Vec<Option<String>> =
-        input.iter().map(|value| value.map(str::to_owned)).collect();
-
     if owned_input.is_empty() {
-        return run_adapter_cast_chunk(&build_cast_plan()?, &owned_input);
+        return run_adapter_cast_chunk(&build_cast_plan()?, owned_input);
     }
 
     let partition_count = cmp::max(1, partitions);
@@ -275,15 +315,12 @@ pub fn run_adapter_cast(
     Ok(merged)
 }
 
-pub fn run_adapter_cast_parallel(
-    input: &[Option<&str>],
+fn run_cast_on_owned_input_parallel(
+    owned_input: &[Option<String>],
     partitions: usize,
 ) -> Result<AdapterRunResult, String> {
-    let owned_input: Vec<Option<String>> =
-        input.iter().map(|value| value.map(str::to_owned)).collect();
-
     if owned_input.is_empty() {
-        return run_adapter_cast_chunk(&build_cast_plan()?, &owned_input);
+        return run_adapter_cast_chunk(&build_cast_plan()?, owned_input);
     }
 
     let partition_count = cmp::max(1, partitions);
@@ -331,19 +368,50 @@ pub fn run_adapter_cast_parallel(
     Ok(merged)
 }
 
+fn run_host_runtime_cast_pipeline(
+    owned_input: &[Option<String>],
+    partitions: usize,
+    parallel: bool,
+) -> Result<AdapterRunResult, String> {
+    if parallel {
+        run_cast_on_owned_input_parallel(owned_input, partitions)
+    } else {
+        run_cast_on_owned_input_serial(owned_input, partitions)
+    }
+}
+
+pub fn run_adapter_cast(
+    input: &[Option<&str>],
+    partitions: usize,
+) -> Result<AdapterRunResult, String> {
+    let owned_input: Vec<Option<String>> =
+        input.iter().map(|value| value.map(str::to_owned)).collect();
+    run_cast_on_owned_input_serial(&owned_input, partitions)
+}
+
+pub fn run_adapter_cast_parallel(
+    input: &[Option<&str>],
+    partitions: usize,
+) -> Result<AdapterRunResult, String> {
+    let owned_input: Vec<Option<String>> =
+        input.iter().map(|value| value.map(str::to_owned)).collect();
+    run_cast_on_owned_input_parallel(&owned_input, partitions)
+}
+
 pub fn run_host_runtime_cast(
     request: &HostRuntimeCastRequest,
 ) -> Result<HostRuntimeCastRunResult, String> {
     ensure_positive_partitions(request.partitions, "run_host_runtime_cast")?;
+    enforce_runtime_context_before_execution(request.runtime_context, "run_host_runtime_cast")?;
 
-    let borrowed_input: Vec<Option<&str>> =
-        request.input.iter().map(|value| value.as_deref()).collect();
+    let result =
+        run_host_runtime_cast_pipeline(&request.input, request.partitions, request.parallel)?;
 
-    let result = if request.parallel {
-        run_adapter_cast_parallel(&borrowed_input, request.partitions)?
-    } else {
-        run_adapter_cast(&borrowed_input, request.partitions)?
-    };
+    enforce_runtime_context_after_execution(
+        request.runtime_context,
+        result.warning_count,
+        "run_host_runtime_cast",
+    )?;
 
     Ok(HostRuntimeCastRunResult {
         output: result.output,
@@ -351,7 +419,7 @@ pub fn run_host_runtime_cast(
         trace: vec![HostRuntimeCastTraceEntry {
             surface: HostRuntimeCastSurface::PipeInputBatch,
             status: HostRuntimeCastStatus::Completed {
-                rows: borrowed_input.len(),
+                rows: request.input.len(),
                 warning_count: result.warning_count,
                 parallel: request.parallel,
             },
@@ -611,6 +679,10 @@ pub fn run_host_runtime_inner_hash_join(
     request: &HostRuntimeJoinRequest,
 ) -> Result<HostRuntimeJoinRunResult, String> {
     ensure_positive_partitions(request.partitions, "run_host_runtime_inner_hash_join")?;
+    enforce_runtime_context_before_execution(
+        request.runtime_context,
+        "run_host_runtime_inner_hash_join",
+    )?;
 
     let plan = build_join_plan(request.probe_output_row_limit)?;
     let execution = plan.execution();
@@ -697,6 +769,12 @@ pub fn run_host_runtime_inner_hash_join(
         HostRuntimeJoinStatus::TerminalSuccess,
     );
 
+    enforce_runtime_context_after_execution(
+        request.runtime_context,
+        0,
+        "run_host_runtime_inner_hash_join",
+    )?;
+
     Ok(HostRuntimeJoinRunResult {
         rows: canonicalize_join_rows(rows),
         warning_count: 0,
@@ -711,6 +789,7 @@ pub fn run_adapter_inner_hash_join_with_probe_output_row_limit(
     let runtime_result = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
         partitions,
         probe_output_row_limit,
+        runtime_context: default_adapter_runtime_context(),
     })?;
 
     Ok(JoinAdapterRunResult {
@@ -875,6 +954,7 @@ mod tests {
             input: vec![Some("bad".to_string()), Some("5.20".to_string()), None],
             partitions: 2,
             parallel: false,
+            runtime_context: default_adapter_runtime_context(),
         };
         let result =
             run_host_runtime_cast(&request).expect("host-runtime cast request should execute");
@@ -896,6 +976,7 @@ mod tests {
         let result = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
             partitions: 1,
             probe_output_row_limit: Some(1),
+            runtime_context: default_adapter_runtime_context(),
         })
         .expect("host-runtime join request should execute");
 
@@ -965,6 +1046,7 @@ mod tests {
             input: vec![None],
             partitions: 0,
             parallel: false,
+            runtime_context: default_adapter_runtime_context(),
         })
         .expect_err("host-runtime cast must fail closed for partitions=0");
         assert!(
@@ -976,11 +1058,45 @@ mod tests {
         let join_err = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
             partitions: 0,
             probe_output_row_limit: None,
+            runtime_context: default_adapter_runtime_context(),
         })
         .expect_err("host-runtime join must fail closed for partitions=0");
         assert!(
             join_err.contains("partitions >= 1"),
             "unexpected join error: {}",
+            join_err
+        );
+    }
+
+    #[test]
+    fn host_runtime_paths_reject_elapsed_deadline() {
+        let elapsed_context = HostRuntimeRequestContext {
+            deadline: Instant::now(),
+            max_warning_count: usize::MAX,
+        };
+
+        let cast_err = run_host_runtime_cast(&HostRuntimeCastRequest {
+            input: vec![Some("bad".to_string())],
+            partitions: 1,
+            parallel: false,
+            runtime_context: elapsed_context,
+        })
+        .expect_err("host-runtime cast must fail when mapped deadline is already elapsed");
+        assert!(
+            cast_err.contains("deadline exceeded"),
+            "unexpected cast deadline error: {}",
+            cast_err
+        );
+
+        let join_err = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
+            partitions: 1,
+            probe_output_row_limit: None,
+            runtime_context: elapsed_context,
+        })
+        .expect_err("host-runtime join must fail when mapped deadline is already elapsed");
+        assert!(
+            join_err.contains("deadline exceeded"),
+            "unexpected join deadline error: {}",
             join_err
         );
     }
