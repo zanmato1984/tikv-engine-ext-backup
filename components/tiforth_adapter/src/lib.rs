@@ -39,6 +39,79 @@ pub struct JoinAdapterRunResult {
     pub warning_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeCastRequest {
+    pub input: Vec<Option<String>>,
+    pub partitions: usize,
+    pub parallel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRuntimeCastSurface {
+    PipeInputBatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRuntimeCastStatus {
+    Completed {
+        rows: usize,
+        warning_count: u32,
+        parallel: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeCastTraceEntry {
+    pub surface: HostRuntimeCastSurface,
+    pub status: HostRuntimeCastStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeCastRunResult {
+    pub output: Vec<Option<String>>,
+    pub warning_count: u32,
+    pub trace: Vec<HostRuntimeCastTraceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeJoinRequest {
+    pub partitions: usize,
+    pub probe_output_row_limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRuntimeJoinSurface {
+    SinkBuildInput,
+    DrainBuildInput,
+    PipeProbeInput,
+    DrainProbeInput,
+    ContinueProbeOutput,
+    FinishSuccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRuntimeJoinStatus {
+    PipeSinkNeedsMore,
+    SourcePipeHasMore { row_count: usize },
+    PipeEven { row_count: usize },
+    FinishedNone,
+    FinishedWithRows { row_count: usize },
+    TerminalSuccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeJoinTraceEntry {
+    pub surface: HostRuntimeJoinSurface,
+    pub status: HostRuntimeJoinStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRuntimeJoinRunResult {
+    pub rows: Vec<JoinOutputRow>,
+    pub warning_count: u32,
+    pub trace: Vec<HostRuntimeJoinTraceEntry>,
+}
+
 fn cast_input_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "source",
@@ -136,6 +209,13 @@ fn decode_decimal_output_strings(
     }
 
     Ok(values)
+}
+
+fn ensure_positive_partitions(partitions: usize, caller: &str) -> Result<(), String> {
+    if partitions == 0 {
+        return Err(format!("{caller} requires partitions >= 1"));
+    }
+    Ok(())
 }
 
 fn run_adapter_cast_chunk(
@@ -251,6 +331,34 @@ pub fn run_adapter_cast_parallel(
     Ok(merged)
 }
 
+pub fn run_host_runtime_cast(
+    request: &HostRuntimeCastRequest,
+) -> Result<HostRuntimeCastRunResult, String> {
+    ensure_positive_partitions(request.partitions, "run_host_runtime_cast")?;
+
+    let borrowed_input: Vec<Option<&str>> =
+        request.input.iter().map(|value| value.as_deref()).collect();
+
+    let result = if request.parallel {
+        run_adapter_cast_parallel(&borrowed_input, request.partitions)?
+    } else {
+        run_adapter_cast(&borrowed_input, request.partitions)?
+    };
+
+    Ok(HostRuntimeCastRunResult {
+        output: result.output,
+        warning_count: result.warning_count,
+        trace: vec![HostRuntimeCastTraceEntry {
+            surface: HostRuntimeCastSurface::PipeInputBatch,
+            status: HostRuntimeCastStatus::Completed {
+                rows: borrowed_input.len(),
+                warning_count: result.warning_count,
+                parallel: request.parallel,
+            },
+        }],
+    })
+}
+
 fn join_build_input_rows() -> Vec<JoinInputRow> {
     vec![
         JoinInputRow {
@@ -363,102 +471,98 @@ fn join_input_batch(schema: SchemaRef, rows: &[JoinInputRow]) -> Result<RecordBa
         .map_err(|error| format!("join input batch build failed: {error}"))
 }
 
-fn expect_pipe_sink_needs_more(step: &str, output: OpOutput<RecordBatch>) -> Result<(), String> {
-    match output {
-        OpOutput::PipeSinkNeedsMore => Ok(()),
-        OpOutput::SourcePipeHasMore(_) => Err(format!(
-            "{step} returned SourcePipeHasMore, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::PipeEven(_) => Err(format!(
-            "{step} returned PipeEven, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::Finished(_) => Err(format!(
-            "{step} returned Finished, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::Blocked(_) => Err(format!(
-            "{step} returned Blocked, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::PipeYield => Err(format!(
-            "{step} returned PipeYield, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::PipeYieldBack => Err(format!(
-            "{step} returned PipeYieldBack, expected PipeSinkNeedsMore"
-        )),
-        OpOutput::Cancelled => Err(format!(
-            "{step} returned Cancelled, expected PipeSinkNeedsMore"
-        )),
-    }
-}
-
-fn expect_finished_none(step: &str, output: OpOutput<RecordBatch>) -> Result<(), String> {
-    match output {
-        OpOutput::Finished(None) => Ok(()),
-        OpOutput::Finished(Some(_)) => Err(format!(
-            "{step} returned Finished(Some), expected Finished(None)"
-        )),
-        OpOutput::SourcePipeHasMore(_) => Err(format!(
-            "{step} returned SourcePipeHasMore, expected Finished(None)"
-        )),
-        OpOutput::PipeSinkNeedsMore => Err(format!(
-            "{step} returned PipeSinkNeedsMore, expected Finished(None)"
-        )),
-        OpOutput::PipeEven(_) => Err(format!("{step} returned PipeEven, expected Finished(None)")),
-        OpOutput::Blocked(_) => Err(format!("{step} returned Blocked, expected Finished(None)")),
-        OpOutput::PipeYield => Err(format!(
-            "{step} returned PipeYield, expected Finished(None)"
-        )),
-        OpOutput::PipeYieldBack => Err(format!(
-            "{step} returned PipeYieldBack, expected Finished(None)"
-        )),
-        OpOutput::Cancelled => Err(format!(
-            "{step} returned Cancelled, expected Finished(None)"
-        )),
-    }
-}
-
-fn append_probe_output_rows(
+fn host_runtime_join_status_from_output(
     step: &str,
     output: OpOutput<RecordBatch>,
     rows: &mut Vec<JoinOutputRow>,
-) -> Result<bool, String> {
+) -> Result<HostRuntimeJoinStatus, String> {
     match output {
-        OpOutput::PipeSinkNeedsMore | OpOutput::Finished(None) => Ok(false),
-        OpOutput::PipeEven(batch) | OpOutput::Finished(Some(batch)) => {
-            append_join_output_rows(&batch, rows)?;
-            Ok(false)
-        }
+        OpOutput::PipeSinkNeedsMore => Ok(HostRuntimeJoinStatus::PipeSinkNeedsMore),
         OpOutput::SourcePipeHasMore(batch) => {
+            let row_count = batch.num_rows();
             append_join_output_rows(&batch, rows)?;
-            Ok(true)
+            Ok(HostRuntimeJoinStatus::SourcePipeHasMore { row_count })
+        }
+        OpOutput::PipeEven(batch) => {
+            let row_count = batch.num_rows();
+            append_join_output_rows(&batch, rows)?;
+            Ok(HostRuntimeJoinStatus::PipeEven { row_count })
+        }
+        OpOutput::Finished(None) => Ok(HostRuntimeJoinStatus::FinishedNone),
+        OpOutput::Finished(Some(batch)) => {
+            let row_count = batch.num_rows();
+            append_join_output_rows(&batch, rows)?;
+            Ok(HostRuntimeJoinStatus::FinishedWithRows { row_count })
         }
         OpOutput::Blocked(_) => Err(format!(
-            "{step} returned Blocked, expected probe output or terminal status"
+            "{step} returned Blocked, expected explicit host-runtime status"
         )),
         OpOutput::PipeYield => Err(format!(
-            "{step} returned PipeYield, expected probe output or terminal status"
+            "{step} returned PipeYield, expected explicit host-runtime status"
         )),
         OpOutput::PipeYieldBack => Err(format!(
-            "{step} returned PipeYieldBack, expected probe output or terminal status"
+            "{step} returned PipeYieldBack, expected explicit host-runtime status"
         )),
         OpOutput::Cancelled => Err(format!(
-            "{step} returned Cancelled, expected probe output or terminal status"
+            "{step} returned Cancelled, expected explicit host-runtime status"
         )),
     }
 }
 
-fn drain_probe_output_continuation(
+fn record_host_runtime_join_trace(
+    trace: &mut Vec<HostRuntimeJoinTraceEntry>,
+    surface: HostRuntimeJoinSurface,
+    status: HostRuntimeJoinStatus,
+) {
+    trace.push(HostRuntimeJoinTraceEntry { surface, status });
+}
+
+fn ensure_build_sink_status(status: &HostRuntimeJoinStatus, step: &str) -> Result<(), String> {
+    if matches!(status, HostRuntimeJoinStatus::PipeSinkNeedsMore) {
+        return Ok(());
+    }
+    Err(format!(
+        "{step} returned {status:?}, expected PipeSinkNeedsMore"
+    ))
+}
+
+fn ensure_build_drain_status(status: &HostRuntimeJoinStatus, step: &str) -> Result<(), String> {
+    if matches!(status, HostRuntimeJoinStatus::FinishedNone) {
+        return Ok(());
+    }
+    Err(format!("{step} returned {status:?}, expected FinishedNone"))
+}
+
+fn collect_probe_surface_status(
     execution: &InnerHashJoinExecution,
-    step: &str,
-    output: OpOutput<RecordBatch>,
+    first_step: &str,
+    first_surface: HostRuntimeJoinSurface,
+    first_output: OpOutput<RecordBatch>,
     rows: &mut Vec<JoinOutputRow>,
+    trace: &mut Vec<HostRuntimeJoinTraceEntry>,
 ) -> Result<(), String> {
-    let mut needs_continue_output = append_probe_output_rows(step, output, rows)?;
-    while needs_continue_output {
+    let mut status = host_runtime_join_status_from_output(first_step, first_output, rows)?;
+    let mut needs_continue = matches!(status, HostRuntimeJoinStatus::SourcePipeHasMore { .. });
+    record_host_runtime_join_trace(trace, first_surface, status.clone());
+
+    while needs_continue {
         let continued_output = execution
             .continue_output()
             .map_err(|error| format!("continue_output(probe) failed: {error:?}"))?;
-        needs_continue_output =
-            append_probe_output_rows("continue_output(probe)", continued_output, rows)?;
+        status =
+            host_runtime_join_status_from_output("continue_output(probe)", continued_output, rows)?;
+        if matches!(status, HostRuntimeJoinStatus::PipeSinkNeedsMore) {
+            return Err(
+                "continue_output(probe) returned PipeSinkNeedsMore, expected output/terminal status"
+                    .to_string(),
+            );
+        }
+        needs_continue = matches!(status, HostRuntimeJoinStatus::SourcePipeHasMore { .. });
+        record_host_runtime_join_trace(
+            trace,
+            HostRuntimeJoinSurface::ContinueProbeOutput,
+            status.clone(),
+        );
     }
     Ok(())
 }
@@ -509,58 +613,73 @@ pub fn run_adapter_inner_hash_join(partitions: usize) -> Result<JoinAdapterRunRe
     run_adapter_inner_hash_join_with_probe_output_row_limit(partitions, None)
 }
 
-pub fn run_adapter_inner_hash_join_with_probe_output_row_limit(
-    partitions: usize,
-    probe_output_row_limit: Option<usize>,
-) -> Result<JoinAdapterRunResult, String> {
-    let plan = build_join_plan(probe_output_row_limit)?;
+pub fn run_host_runtime_inner_hash_join(
+    request: &HostRuntimeJoinRequest,
+) -> Result<HostRuntimeJoinRunResult, String> {
+    ensure_positive_partitions(request.partitions, "run_host_runtime_inner_hash_join")?;
+
+    let plan = build_join_plan(request.probe_output_row_limit)?;
     let execution = plan.execution();
 
     let build_rows = join_build_input_rows();
     let probe_rows = join_probe_input_rows();
-    let partition_count = cmp::max(1, partitions);
+    let partition_count = request.partitions;
 
-    let mut result = JoinAdapterRunResult {
-        rows: Vec::new(),
-        warning_count: 0,
-    };
+    let mut rows = Vec::new();
+    let mut trace = Vec::new();
 
     if !build_rows.is_empty() {
-        let build_chunk_size = cmp::max(
-            1,
-            (build_rows.len() + partition_count - 1) / partition_count,
-        );
+        let build_chunk_size = cmp::max(1, build_rows.len().div_ceil(partition_count));
         for start in (0..build_rows.len()).step_by(build_chunk_size) {
             let end = cmp::min(build_rows.len(), start + build_chunk_size);
             let batch = join_input_batch(build_join_schema("build"), &build_rows[start..end])?;
             let output = execution
                 .drive_input_batch(0, Some(batch))
                 .map_err(|error| format!("drive_input_batch(build) failed: {error:?}"))?;
-            expect_pipe_sink_needs_more("drive_input_batch(build)", output)?;
+            let status = host_runtime_join_status_from_output(
+                "drive_input_batch(build)",
+                output,
+                &mut rows,
+            )?;
+            ensure_build_sink_status(&status, "drive_input_batch(build)")?;
+            record_host_runtime_join_trace(
+                &mut trace,
+                HostRuntimeJoinSurface::SinkBuildInput,
+                status,
+            );
         }
     }
 
     let build_end_output = execution
         .drive_end_of_input(0)
         .map_err(|error| format!("drive_end_of_input(build) failed: {error:?}"))?;
-    expect_finished_none("drive_end_of_input(build)", build_end_output)?;
+    let build_end_status = host_runtime_join_status_from_output(
+        "drive_end_of_input(build)",
+        build_end_output,
+        &mut rows,
+    )?;
+    ensure_build_drain_status(&build_end_status, "drive_end_of_input(build)")?;
+    record_host_runtime_join_trace(
+        &mut trace,
+        HostRuntimeJoinSurface::DrainBuildInput,
+        build_end_status,
+    );
 
     if !probe_rows.is_empty() {
-        let probe_chunk_size = cmp::max(
-            1,
-            (probe_rows.len() + partition_count - 1) / partition_count,
-        );
+        let probe_chunk_size = cmp::max(1, probe_rows.len().div_ceil(partition_count));
         for start in (0..probe_rows.len()).step_by(probe_chunk_size) {
             let end = cmp::min(probe_rows.len(), start + probe_chunk_size);
             let batch = join_input_batch(build_join_schema("probe"), &probe_rows[start..end])?;
             let output = execution
                 .drive_input_batch(1, Some(batch))
                 .map_err(|error| format!("drive_input_batch(probe) failed: {error:?}"))?;
-            drain_probe_output_continuation(
+            collect_probe_surface_status(
                 &execution,
                 "drive_input_batch(probe)",
+                HostRuntimeJoinSurface::PipeProbeInput,
                 output,
-                &mut result.rows,
+                &mut rows,
+                &mut trace,
             )?;
         }
     }
@@ -568,16 +687,42 @@ pub fn run_adapter_inner_hash_join_with_probe_output_row_limit(
     let probe_end_output = execution
         .drive_end_of_input(1)
         .map_err(|error| format!("drive_end_of_input(probe) failed: {error:?}"))?;
-    drain_probe_output_continuation(
+    collect_probe_surface_status(
         &execution,
         "drive_end_of_input(probe)",
+        HostRuntimeJoinSurface::DrainProbeInput,
         probe_end_output,
-        &mut result.rows,
+        &mut rows,
+        &mut trace,
     )?;
 
     execution.finish_success();
-    result.rows = canonicalize_join_rows(result.rows);
-    Ok(result)
+    record_host_runtime_join_trace(
+        &mut trace,
+        HostRuntimeJoinSurface::FinishSuccess,
+        HostRuntimeJoinStatus::TerminalSuccess,
+    );
+
+    Ok(HostRuntimeJoinRunResult {
+        rows: canonicalize_join_rows(rows),
+        warning_count: 0,
+        trace,
+    })
+}
+
+pub fn run_adapter_inner_hash_join_with_probe_output_row_limit(
+    partitions: usize,
+    probe_output_row_limit: Option<usize>,
+) -> Result<JoinAdapterRunResult, String> {
+    let runtime_result = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
+        partitions,
+        probe_output_row_limit,
+    })?;
+
+    Ok(JoinAdapterRunResult {
+        rows: runtime_result.rows,
+        warning_count: runtime_result.warning_count,
+    })
 }
 
 fn donor_native_inner_hash_join_reference() -> (Vec<JoinOutputRow>, u32) {
@@ -728,5 +873,121 @@ mod tests {
 
         assert_eq!(split_output.warning_count, expected_warning_count);
         assert_eq!(split_output.rows, expected_rows);
+    }
+
+    #[test]
+    fn host_runtime_cast_trace_is_explicit() {
+        let request = HostRuntimeCastRequest {
+            input: vec![Some("bad".to_string()), Some("5.20".to_string()), None],
+            partitions: 2,
+            parallel: false,
+        };
+        let result =
+            run_host_runtime_cast(&request).expect("host-runtime cast request should execute");
+        assert_eq!(
+            result.trace,
+            vec![HostRuntimeCastTraceEntry {
+                surface: HostRuntimeCastSurface::PipeInputBatch,
+                status: HostRuntimeCastStatus::Completed {
+                    rows: 3,
+                    warning_count: 0,
+                    parallel: false,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn host_runtime_inner_hash_join_trace_is_explicit() {
+        let result = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
+            partitions: 1,
+            probe_output_row_limit: Some(1),
+        })
+        .expect("host-runtime join request should execute");
+
+        assert!(
+            result.trace.iter().any(|entry| {
+                entry.surface == HostRuntimeJoinSurface::PipeProbeInput
+                    && matches!(
+                        entry.status,
+                        HostRuntimeJoinStatus::SourcePipeHasMore { .. }
+                            | HostRuntimeJoinStatus::PipeEven { .. }
+                    )
+            }),
+            "expected probe pipe trace with explicit output status: {:?}",
+            result.trace
+        );
+        let saw_source_pipe = result.trace.iter().any(|entry| {
+            matches!(
+                entry.status,
+                HostRuntimeJoinStatus::SourcePipeHasMore { .. }
+            )
+        });
+        if saw_source_pipe {
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|entry| entry.surface == HostRuntimeJoinSurface::ContinueProbeOutput),
+                "expected continue_output trace after SourcePipeHasMore: {:?}",
+                result.trace
+            );
+        } else {
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .all(|entry| { entry.surface != HostRuntimeJoinSurface::ContinueProbeOutput }),
+                "unexpected continue_output trace without SourcePipeHasMore: {:?}",
+                result.trace
+            );
+        }
+        assert!(
+            result.trace.iter().any(|entry| {
+                entry.surface == HostRuntimeJoinSurface::DrainProbeInput
+                    && matches!(
+                        entry.status,
+                        HostRuntimeJoinStatus::PipeSinkNeedsMore
+                            | HostRuntimeJoinStatus::FinishedNone
+                            | HostRuntimeJoinStatus::FinishedWithRows { .. }
+                    )
+            }),
+            "expected explicit drain trace: {:?}",
+            result.trace
+        );
+        assert!(
+            result.trace.iter().any(|entry| {
+                entry.surface == HostRuntimeJoinSurface::FinishSuccess
+                    && entry.status == HostRuntimeJoinStatus::TerminalSuccess
+            }),
+            "expected explicit terminal trace: {:?}",
+            result.trace
+        );
+    }
+
+    #[test]
+    fn host_runtime_paths_reject_zero_partitions() {
+        let cast_err = run_host_runtime_cast(&HostRuntimeCastRequest {
+            input: vec![None],
+            partitions: 0,
+            parallel: false,
+        })
+        .expect_err("host-runtime cast must fail closed for partitions=0");
+        assert!(
+            cast_err.contains("partitions >= 1"),
+            "unexpected cast error: {}",
+            cast_err
+        );
+
+        let join_err = run_host_runtime_inner_hash_join(&HostRuntimeJoinRequest {
+            partitions: 0,
+            probe_output_row_limit: None,
+        })
+        .expect_err("host-runtime join must fail closed for partitions=0");
+        assert!(
+            join_err.contains("partitions >= 1"),
+            "unexpected join error: {}",
+            join_err
+        );
     }
 }

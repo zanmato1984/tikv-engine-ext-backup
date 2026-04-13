@@ -8,10 +8,14 @@ use tidb_query_datatype::expr::{EvalConfig, EvalContext};
 use tikv_util::deadline::Deadline;
 use tipb::{DagRequest, ExecType, Executor};
 
-pub use tiforth_adapter::{AdapterRunResult, JoinAdapterRunResult, JoinOutputRow};
+pub use tiforth_adapter::{
+    AdapterRunResult, HostRuntimeCastStatus, HostRuntimeCastSurface, HostRuntimeCastTraceEntry,
+    HostRuntimeJoinStatus, HostRuntimeJoinSurface, HostRuntimeJoinTraceEntry, JoinAdapterRunResult,
+    JoinOutputRow,
+};
 use tiforth_adapter::{
-    run_adapter_cast, run_adapter_cast_parallel, run_adapter_inner_hash_join,
-    run_adapter_inner_hash_join_with_probe_output_row_limit,
+    HostRuntimeCastRequest, HostRuntimeJoinRequest, run_host_runtime_cast,
+    run_host_runtime_inner_hash_join,
 };
 
 #[derive(Clone, Debug)]
@@ -33,15 +37,21 @@ enum DonorExecutorProvingEntry {
 }
 
 pub enum DonorExecutorProvingResult {
-    Cast(AdapterRunResult),
-    InnerHashJoin(JoinAdapterRunResult),
+    Cast {
+        run_result: AdapterRunResult,
+        host_runtime_trace: Vec<HostRuntimeCastTraceEntry>,
+    },
+    InnerHashJoin {
+        run_result: JoinAdapterRunResult,
+        host_runtime_trace: Vec<HostRuntimeJoinTraceEntry>,
+    },
 }
 
 impl DonorExecutorProvingResult {
     pub fn into_cast(self) -> Result<AdapterRunResult, String> {
         match self {
-            Self::Cast(result) => Ok(result),
-            Self::InnerHashJoin(_) => {
+            Self::Cast { run_result, .. } => Ok(run_result),
+            Self::InnerHashJoin { .. } => {
                 Err("runtime request returned inner hash join result, expected cast".to_string())
             }
         }
@@ -49,10 +59,28 @@ impl DonorExecutorProvingResult {
 
     pub fn into_inner_hash_join(self) -> Result<JoinAdapterRunResult, String> {
         match self {
-            Self::InnerHashJoin(result) => Ok(result),
-            Self::Cast(_) => {
+            Self::InnerHashJoin { run_result, .. } => Ok(run_result),
+            Self::Cast { .. } => {
                 Err("runtime request returned cast result, expected inner hash join".to_string())
             }
+        }
+    }
+
+    pub fn cast_host_runtime_trace(&self) -> Option<&[HostRuntimeCastTraceEntry]> {
+        match self {
+            Self::Cast {
+                host_runtime_trace, ..
+            } => Some(host_runtime_trace.as_slice()),
+            Self::InnerHashJoin { .. } => None,
+        }
+    }
+
+    pub fn inner_hash_join_host_runtime_trace(&self) -> Option<&[HostRuntimeJoinTraceEntry]> {
+        match self {
+            Self::InnerHashJoin {
+                host_runtime_trace, ..
+            } => Some(host_runtime_trace.as_slice()),
+            Self::Cast { .. } => None,
         }
     }
 }
@@ -163,8 +191,26 @@ fn enforce_runtime_context(
     Ok(())
 }
 
-fn borrow_cast_input(input: &[Option<String>]) -> Vec<Option<&str>> {
-    input.iter().map(|value| value.as_deref()).collect()
+fn map_cast_runtime_request_to_host_runtime_request(
+    input: &[Option<String>],
+    partitions: usize,
+    parallel: bool,
+) -> HostRuntimeCastRequest {
+    HostRuntimeCastRequest {
+        input: input.to_vec(),
+        partitions,
+        parallel,
+    }
+}
+
+fn map_inner_hash_join_runtime_request_to_host_runtime_request(
+    partitions: usize,
+    probe_output_row_limit: Option<usize>,
+) -> HostRuntimeJoinRequest {
+    HostRuntimeJoinRequest {
+        partitions,
+        probe_output_row_limit,
+    }
 }
 
 pub fn build_cast_donor_executor_runtime_request(
@@ -208,32 +254,38 @@ pub fn run_tiforth_donor_executor_runtime_request(
     match &request.entry {
         DonorExecutorProvingEntry::Cast { input, parallel } => {
             ensure_runtime_entry_kind(&runtime_context, ProvingEntryKind::Cast)?;
-            let borrowed_input = borrow_cast_input(input);
-
-            let run_result = if *parallel {
-                run_adapter_cast_parallel(&borrowed_input, request.partitions)
-            } else {
-                run_adapter_cast(&borrowed_input, request.partitions)
-            }?;
-
-            enforce_runtime_context(&runtime_context, run_result.warning_count)?;
-            Ok(DonorExecutorProvingResult::Cast(run_result))
+            let host_request = map_cast_runtime_request_to_host_runtime_request(
+                input,
+                request.partitions,
+                *parallel,
+            );
+            let host_result = run_host_runtime_cast(&host_request)?;
+            enforce_runtime_context(&runtime_context, host_result.warning_count)?;
+            Ok(DonorExecutorProvingResult::Cast {
+                run_result: AdapterRunResult {
+                    output: host_result.output,
+                    warning_count: host_result.warning_count,
+                },
+                host_runtime_trace: host_result.trace,
+            })
         }
         DonorExecutorProvingEntry::InnerHashJoin {
             probe_output_row_limit,
         } => {
             ensure_runtime_entry_kind(&runtime_context, ProvingEntryKind::InnerHashJoin)?;
-
-            let run_result = match probe_output_row_limit {
-                Some(limit) => run_adapter_inner_hash_join_with_probe_output_row_limit(
-                    request.partitions,
-                    Some(*limit),
-                ),
-                None => run_adapter_inner_hash_join(request.partitions),
-            }?;
-
-            enforce_runtime_context(&runtime_context, run_result.warning_count)?;
-            Ok(DonorExecutorProvingResult::InnerHashJoin(run_result))
+            let host_request = map_inner_hash_join_runtime_request_to_host_runtime_request(
+                request.partitions,
+                *probe_output_row_limit,
+            );
+            let host_result = run_host_runtime_inner_hash_join(&host_request)?;
+            enforce_runtime_context(&runtime_context, host_result.warning_count)?;
+            Ok(DonorExecutorProvingResult::InnerHashJoin {
+                run_result: JoinAdapterRunResult {
+                    rows: host_result.rows,
+                    warning_count: host_result.warning_count,
+                },
+                host_runtime_trace: host_result.trace,
+            })
         }
     }
 }
