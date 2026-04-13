@@ -551,12 +551,6 @@ fn collect_probe_surface_status(
             .map_err(|error| format!("continue_output(probe) failed: {error:?}"))?;
         status =
             host_runtime_join_status_from_output("continue_output(probe)", continued_output, rows)?;
-        if matches!(status, HostRuntimeJoinStatus::PipeSinkNeedsMore) {
-            return Err(
-                "continue_output(probe) returned PipeSinkNeedsMore, expected output/terminal status"
-                    .to_string(),
-            );
-        }
         needs_continue = matches!(status, HostRuntimeJoinStatus::SourcePipeHasMore { .. });
         record_host_runtime_join_trace(
             trace,
