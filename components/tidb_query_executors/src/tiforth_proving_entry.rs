@@ -14,14 +14,14 @@ use tiforth_adapter::{
     run_adapter_inner_hash_join_with_probe_output_row_limit,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DonorExecutorProvingRequest {
     dag_request: DagRequest,
     partitions: usize,
     entry: DonorExecutorProvingEntry,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum DonorExecutorProvingEntry {
     Cast {
         input: Vec<Option<String>>,
